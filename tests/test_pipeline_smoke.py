@@ -651,3 +651,100 @@ def test_thousandfold_unit_errors_on_small_rows_are_scaled(con):
         """
     ).fetchone()[0]
     assert worst < 100e6, worst
+
+
+def test_merged_away_bdcs_are_in_the_backtest_and_never_in_the_live_book(con):
+    # Yahoo drops a ticker when it is delisted: without these the test would be run on the survivors
+    if not table_exists(con, "ref", "former_tickers"):
+        pytest.skip("ref.former_tickers not built")
+    priced = dict(con.execute(
+        "SELECT f.ticker, max(p.date) = f.last_trade FROM ref.former_tickers f "
+        "JOIN market.prices p USING (ticker) GROUP BY f.ticker, f.last_trade"
+    ).fetchall())
+    if not priced:
+        pytest.skip("no prices for merged-away tickers (TIINGO_API_KEY not set)")
+    assert all(priced.values()), priced
+    tested = {r[0] for r in con.execute(
+        "SELECT DISTINCT u.ticker FROM signals.bt_event_universe u JOIN ref.former_tickers f USING (cik)"
+    ).fetchall()}
+    assert {"BKCC", "LRFC", "MRCC"} <= tested, tested
+    # held to the last trading day, never beyond it, and never a position of a few days
+    bad = con.execute(
+        """
+        SELECT count(*) FROM signals.bt_event_universe u JOIN ref.former_tickers f USING (cik)
+        WHERE u.exit_date > f.last_trade OR u.hold_days < 20
+        """
+    ).fetchone()[0]
+    assert bad == 0
+    # nothing about today shows them as tradable
+    assert con.execute(
+        "SELECT count(*) FROM signals.strategy_latest s JOIN ref.former_tickers f USING (cik)"
+    ).fetchone()[0] == 0
+    assert con.execute(
+        "SELECT count(*) FROM ref.bdc_master m JOIN ref.former_tickers f USING (cik) WHERE m.is_public"
+    ).fetchone()[0] == 0
+
+
+def test_loan_value_tables(con):
+    if not table_exists(con, "signals", "lv_predictions"):
+        pytest.skip("loan value not built (uv run soi build loanvalue)")
+    # positions are real-sized loans with a plausible mark, one row per lender, borrower, lien group and period
+    bad, dup = con.execute(
+        "SELECT count(*) FILTER (WHERE cost < 1000000 OR mark NOT BETWEEN 0 AND 1.3), "
+        "count(*) - count(DISTINCT (cik, issuer_norm, lien, period_end)) FROM signals.lv_positions"
+    ).fetchone()
+    assert bad == 0 and dup == 0
+    n, out_of_range = con.execute(
+        "SELECT count(*), count(*) FILTER (WHERE drop_chance NOT BETWEEN 0 AND 1 OR pred_mark NOT BETWEEN 0 AND 1.3 "
+        "OR pred_change IS NULL) FROM signals.lv_predictions"
+    ).fetchone()
+    assert n > 100_000 and out_of_range == 0
+    # a tested position's outcome lies after the quarter it was scored in; the newest positions have none yet
+    early = con.execute(
+        "SELECT count(*) FROM signals.lv_predictions WHERE fit = 'walk-forward' AND out_period <= period_end"
+    ).fetchone()[0]
+    assert early == 0
+    open_with_outcome = con.execute(
+        "SELECT count(*) FROM signals.lv_predictions WHERE fit = 'latest' AND actual_change IS NOT NULL"
+    ).fetchone()[0]
+    assert open_with_outcome == 0
+    # on later quarters the estimate ranks positions better than the mark alone, at both horizons
+    rows = {(h, m): a for h, m, a in con.execute(
+        "SELECT horizon, model, auc FROM signals.lv_test_summary WHERE model IN ('bucket', 'full')").fetchall()}
+    for h in ("1y", "6m"):
+        assert rows[(h, "full")] > rows[(h, "bucket")] + 0.03
+    # the riskier a tenth is scored, the more of it dropped
+    cal = con.execute(
+        "SELECT actual_drop_rate FROM signals.lv_calibration WHERE horizon = '1y' ORDER BY tenth").fetchall()
+    assert cal[-1][0] > 5 * cal[0][0]
+
+
+def test_fund_value_tables(con):
+    if not table_exists(con, "signals", "fv_summary"):
+        pytest.skip("fund value not built (uv run soi build fundvalue)")
+    # the adjustment is a few percent of net assets and never turns a value per share negative
+    odd = con.execute(
+        "SELECT count(*) FROM signals.fv_funds WHERE writedown NOT BETWEEN -0.5 AND 0.2 OR adj_nav_per_share <= 0"
+    ).fetchone()[0]
+    assert odd == 0
+    # an estimate exists only from the first quarter whose fit saw enough earlier outcomes
+    first_fit, first_filing = con.execute(
+        "SELECT (SELECT min(qtr)::DATE FROM signals.lv_public_funds WHERE horizon = '1y'), "
+        "(SELECT min(qtr)::DATE FROM signals.fv_universe WHERE writedown_1y IS NOT NULL)"
+    ).fetchone()
+    assert first_filing >= first_fit
+    for col in ("writedown_1y_pct", "p_nav_1y_day_pct", "p_adj_nav_1y_day_pct"):
+        lo, hi = con.execute(f"SELECT min({col}), max({col}) FROM signals.fv_universe").fetchone()
+        assert 0 <= lo and hi <= 1
+    # plain and adjusted price / value are scored on the same filings and rank them almost alike
+    rows = {(s, i): (n, c) for s, i, n, c in con.execute(
+        "SELECT sample, input, n_quarters, rank_corr_with_p_nav FROM signals.fv_summary WHERE floor = 100000").fetchall()}
+    for s in ("1y", "6m"):
+        assert len({rows[(s, i)][0] for i in ("p_nav", "p_adj_nav", "writedown", "health")}) == 1
+        assert rows[(s, "p_adj_nav")][1] > 0.95
+    # the default strategy on these rows is the default strategy: same spread as its own table
+    diff = con.execute(
+        "SELECT max(abs(f.spread_gross - s.spread)) FROM signals.fv_periods f JOIN signals.strategy_periods s "
+        "ON s.period_end = f.qtr WHERE f.input = 'health' AND f.floor = 100000 AND f.sample = '6m'"
+    ).fetchone()[0]
+    assert diff is not None and diff < 0.02

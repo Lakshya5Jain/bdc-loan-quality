@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", extra="ignore")
 
     sec_user_agent: str = "soi-research research@example.com"
+    # free token from tiingo.com: prices of BDCs that no longer trade (Yahoo drops them)
+    tiingo_api_key: str | None = None
     data_dir: Path = PROJECT_ROOT / "data"
 
     @property

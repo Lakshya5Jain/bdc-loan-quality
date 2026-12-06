@@ -200,6 +200,10 @@ def load_zip(con: duckdb.DuckDBPyConnection, zpath: Path, force: bool = False) -
         raise
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+    # filings read straight from EDGAR while this file was not out yet are now in it
+    from soi.ingest.edgar_direct import drop_superseded
+
+    drop_superseded(con)
     return counts
 
 

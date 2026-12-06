@@ -16,25 +16,40 @@ Note: the project directory name ends with a trailing space
 ```
 uv run soi ingest --all            # download + load all SEC BDC bulk zips
 uv run soi ingest --since 2025q3   # only files at/after that name
+uv run soi edgar                   # read 10-Q / 10-K filings straight from EDGAR when the SEC's monthly file is not out yet
 uv run soi build holdings|loans|signals|screen|all
-uv run soi prices                  # yfinance for public tickers + market.nav
+uv run soi prices                  # yfinance for public tickers, Tiingo for merged-away ones, + market.nav
 uv run soi ixfootnotes --since 2026-06-30   # footnote links from the filings (non-accrual, PIK)
 uv run soi ixfacts                 # holdings facts from the filings where bulk data misses rows
 uv run soi backtest                # walk-forward backtest of BDC-level signals on public stock returns
 uv run soi build lab               # strategy variants (floors, borrow cost, residual, extra inputs); needs backtest first
 uv run soi build stale|forced|neighbors   # stale marks, forced-seller flags, neighbours of distress (also in build all)
+uv run soi build clean             # loan clean-up beside the loan table: borrower ids, industry, seniority, flag misreads (run before loanvalue)
+uv run soi build loanvalue         # loan value estimate: chance of a ten-point write-down per position (also in build all, ~1.5 min)
+uv run soi build fundvalue         # adjusted NAV per share from the loan estimate + its stock test; needs loanvalue and backtest first
 uv run soi serve                   # or: uv run uvicorn api.main:app --port 8000
 npm --prefix web run dev           # http://localhost:5173
 uv run pytest                      # parser unit tests + smoke tests against data/soi.duckdb
 uv run ruff check src api tests
 ```
 Set `SEC_USER_AGENT="Name email"` in `.env` (SEC requires it).
+Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longer trade; without it
+`soi prices` leaves those tickers as they are.
 
 ## Data source facts
 - SEC BDC Data Sets: https://www.sec.gov/data-research/sec-markets-data/bdc-data-sets
   Files: `.../business-development-company-bdc-data-sets/{2022q4..2025q4}_bdc.zip`, then
   `{2026_01..}_bdc.zip` monthly. Named by *filing* period, not fiscal period.
 - Each zip: `datasets/{sub,num,txt,tag,pre,cal,non}.tsv` plus `soi.tsv` (pivot we do not rely on).
+- The monthly file with a quarter's reports appears weeks after they are filed (`2026_11` was still missing on
+  6 December 2026). `soi edgar` (`ingest/edgar_direct.py`) reads each new filing's XBRL instance (`*_htm.xml`) into
+  `raw.sub/num/txt` rows laid out like the bulk file, `source_file = 'edgar_direct'`; the bulk loader removes them when
+  a file holding the same filing is loaded. It reproduces the bulk conventions (checked on June 2026 reports in both
+  forms: every row and value for OCSL, BXSL, OBDC, GBDC, MAIN, KBDC, HRZN): dates as the nearest month end, period
+  length in quarters (a month is 0), per-share units as `USD`, values to four decimals, accents stripped and every
+  other non-ASCII character dropped from a holding's text (an en dash leaves two spaces), footnotes joined by ` | `.
+  Where the bulk file is worse the filing wins: the bulk cuts long holding texts off (this is what merges GSBD's
+  rows) and doubles quotes; the direct rows do neither, and a figure printed twice keeps the footnotes of both places.
 - Per-holding facts carry `InvestmentIdentifierAxis(us-gaap/YYYY)=<free text>()` in `segments`.
   Numeric tags in `num.tsv`; dates (maturity, acquisition) in `txt.tsv`.
 - Non-accrual / PIK / amendment info is in the `footnote` column of `num.tsv`.
@@ -134,6 +149,19 @@ Set `SEC_USER_AGENT="Name email"` in `.env` (SEC requires it).
   then the latest `filed`. Prior-period dates with < 25% of the BDC's usual row count are
   affiliate roll-forward tables and are dropped (`core.period_source`).
 - BDC master list: business-development-company-YYYY.csv; CIK→ticker: company_tickers.json.
+- `company_tickers.json` only knows today's tickers. BDCs that traded during the data window and
+  were merged away (FCRD 2023, BKCC 2024, OBDE 2025, LRFC 2025, MRCC 2026) are listed by hand in
+  `FORMER_TICKERS` (`ingest/reference.py` -> `ref.former_tickers`). They stay `is_public = FALSE`, so
+  screens and the live book never show them; only the backtests read them (`LISTED_SQL`), holding
+  a merged-away name to its last trading day. Yahoo drops dead tickers: their prices come from Tiingo.
+  First Eagle (FCRD) has prices but no per-loan tags, so it is never scored.
+- A price feed's adjusted close can be wrong around a merger: `DISTRIBUTION_FIXES` (`ingest/reference.py`)
+  holds corrections read from the 8-K. Monroe's final $0.60 was dated 9 April 2026 by the feed, but
+  the shares carried the entitlement to the last trade (due bills), so the feed counted it twice
+  (+37% instead of +22% for the last holding period); Logan Ridge's $0.47 adviser-financed payment
+  to holders of record 6 May 2025 is not in the feed. The feed also repeats the last close without
+  volume after a merger: those rows are dropped. Check the last weeks of any ticker added to
+  `FORMER_TICKERS` (does the price fall by the distribution on its ex-date?).
 
 ## Layout
 - `src/soi/ingest/` download + raw load; `transform/` holdings pivot, identifier parsing, loan linking;
@@ -146,7 +174,51 @@ Set `SEC_USER_AGENT="Name email"` in `.env` (SEC requires it).
   `signals.migration`, `signals.borrower_marks`, `signals.bdc_generosity`, `market.prices`, `market.nav`,
   `market.screen`, `signals.bdc_fundamentals` (NII, coverage, leverage, NAV trend), `signals.bt_*` (backtest),
   `signals.stale_*` (lender disagreement, generosity), `signals.lab_*` (strategy variants), `signals.forced_seller*`
-  (asset coverage flags), `signals.nbr_*` (neighbours of distress). All additive: the default strategy tables never change.
+  (asset coverage flags), `signals.nbr_*` (neighbours of distress), `signals.lv_*` (loan value estimate), `signals.fv_*` (adjusted NAV per share and its stock test). All additive:
+  the default strategy tables never change.
+- Loan value estimate (`signals/loan_value.py`): a position is lender x borrower (`issuer_norm`) x lien group, tranches
+  added up, cost >= $1m (the tiny undrawn lines fold into their loan). `signals.lv_predictions.drop_chance` is the chance
+  the mark loses ten points within the horizon (`1y`, `6m`); `pred_change` / `pred_mark` follow from it. `fit =
+  'walk-forward'` rows were scored by a model fitted only on outcomes observed by that quarter (the test); `'latest'`
+  rows are the open positions. The outcome is the lender's own later mark (a position that left keeps its last mark:
+  filings carry no sale price per loan). It ranks positions and lenders; the size of the write-down came out about
+  half of what happened in 2025-26, so do not read `pred_change` as a level without rescaling.
+  `signals.lv_public_funds` is the public-day variant summed per lender (other managers' marks of the quarter before,
+  the lender's record to its previous period, fit on outcomes observed before the quarter): use it, never
+  `lv_predictions`, for anything traded on a filing day.
+- Loan clean-up (`transform/loan_enrich.py`, `soi build clean`), all additive: `core.borrower_map` (issuer_norm ->
+  borrower_id; names joined when they are the same words, a dba / f/k/a alias, a rename inside one lender confirmed by
+  a second lender, a shared word or the same terms, or a prefix held on the same terms; heading leftovers never join),
+  `core.borrower_industry` (the industry lenders write in the description, one sector per borrower, shared by all its
+  lenders), `core.loan_seniority` (description, else another manager's label at the same margin, else assumed first
+  lien where the fund's own totals by type are 90%+ first lien: Blackstone, HPS), `core.loan_flags_clean`, and the
+  view `signals.loan_clean`. September 2026, loans of $1m+: 8,343 names -> 7,741 borrowers; industry on 78% of loan
+  dollars (was 1%); seniority on 97% (was 73%). `signals/loan_value.py` reads `signals.loan_clean` when it exists.
+- A flag on nearly every loan of a fund is a misread note or column label, not a fact: AGL Private Credit Income
+  showed all 61 loans as non-accrual in June 2026 (valued at 100), StepStone Private Credit 99% as PIK (a
+  "Cash IR / PIK" label). `core.loan_flags_clean` clears a flag carried by 90%+ of a fund's 30+ loans (PIK is kept
+  where the row has a PIK rate). One such fund made 2026 look like a wave of software defaults at borrower level.
+- Industry, second lien and equity-alongside were tested as extra model inputs (`lv_test_summary` model `detail`):
+  on later quarters they made the loan ranking slightly worse at both horizons, so the main model does not use them.
+- Sector labels were read by hand for the 260 largest borrowers (36% of loan dollars) in December 2026: 19 corrected
+  and 24 filled (`SECTOR_FIXES` in `loan_enrich.py`), and two rule mistakes found that way ("Aerospace & Defense" read
+  as technology through the word "space", "Trading Companies & Distributors" as consumer) moved 627 more borrowers.
+  Lenders' own boxes are often not the business (Auctane "Air Freight & Logistics", Guidehouse "Sovereign & Public
+  Finance", PowerSchool "Education"): check a sector result on named borrowers.
+- A borrower counts as bad when 30%+ of the dollars lenders hold in it is bad; "any one lender" picks up single-fund
+  noise on loans that 20-40 funds hold. By that test software borrowers went bad at 1.5% a year in 2023-25 and 8.0%
+  in 2026 (Kaseya 100 -> 68 cents in two quarters at 13 lenders, Cornerstone OnDemand 94 -> 63).
+- The loans the model misses (dropped ten points while in its safer half: 17% of drops) are valued at par, first
+  lien, cash-pay, low margin and widely held; software is twice its share. Two signs from the rest of the borrower's
+  capital were added as the test model `capital` (some lender values some of its debt lower, any seniority; its
+  equity carried below cost): pair accuracy +0.3 points at one year (better in 5 of 7 quarters) and +0.4 at six
+  months (8 of 11). Not yet the main model.
+- Adjusted NAV per share (`signals/fund_value.py`, `signals.fv_funds`) = NAV per share x (1 + expected change of the
+  scored loans in dollars / net assets). Tested December 2026 on the filings of June 2024 - March 2026: price against
+  adjusted NAV ranks the names like plain price / NAV (rank correlation 0.99; the adjustment is ~2% of NAV, discounts
+  run from 0.2x to 1.4x) and buying the cheap fifth lost money either way; the expected write-down alone was positive
+  but weaker than the health score (`signals.fv_summary`). Price / value is ranked with every name priced on the entry
+  day (`p_nav_*_day_pct`); `bt_event_universe.p_nav_pct` compares against the other names' older entry prices.
 - Only trust a BDC-period when `core.reconciliation.coverage` is 0.9-1.1 or `override_note` is set (`data_ok` in signals).
 - Mark-based ratios in `signals.bdc_quarter` (`pct_debt_below_*`, `debt_mark`) use loans that have
   both cost and fair value on both sides (`debt_cost_marked`, `debt_fv_marked`).

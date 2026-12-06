@@ -19,6 +19,42 @@ NOT_EXCHANGE_TRADED: frozenset[int] = frozenset({
 })
 
 
+# BDCs whose shares traded during the data window and were merged away since. The SEC ticker file
+# only knows today's tickers, so without this list the backtest would be run on the survivors.
+# They stay `is_public = FALSE` in ref.bdc_master (nothing about today may show them as tradable);
+# the backtest reads ref.former_tickers next to it. cik -> (old ticker, last day it traded, note)
+FORMER_TICKERS: dict[int, tuple[str, str, str]] = {
+    1464963: ("FCRD", "2023-03-09", "First Eagle Alternative Capital BDC: acquired by Crescent Capital BDC"),
+    1326003: ("BKCC", "2024-03-18", "BlackRock Capital Investment: merged into BlackRock TCP Capital"),
+    1807427: ("OBDE", "2025-01-10", "Blue Owl Capital Corp III: merged into Blue Owl Capital Corp"),
+    1571329: ("LRFC", "2025-07-14", "Logan Ridge Finance: merged into Portman Ridge"),
+    1512931: ("MRCC", "2026-04-14", "Monroe Capital Corp: merged into Horizon Technology Finance"),
+}
+# Corrections to the price feed's distributions around a merger, each read from the company's 8-K.
+#   amount < 0: the feed dates a closing distribution before the last trade although the shares
+#               carried the entitlement to the end (due bills), so the last price already holds it
+#               and the feed's adjusted close counts it twice;
+#   amount > 0: a payment to holders of record that the feed does not carry.
+# ticker -> [(date in the feed / record date, amount per share, source)]
+DISTRIBUTION_FIXES: dict[str, list[tuple[str, float, str]]] = {
+    "MRCC": [("2026-04-09", -0.60,
+              "final distribution, record 10 April 2026: stockholders who sell through the close of trading on "
+              "the closing date of the merger also sell their entitlement (8-K 1 and 13 April 2026)")],
+    "LRFC": [("2025-05-06", 0.47,
+              "pre-closing cash payment financed by the adviser to holders of record 6 May 2025 (8-K 16 July 2025)")],
+}
+
+
+def build_former_tickers(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute(
+        "CREATE OR REPLACE TABLE ref.former_tickers (cik BIGINT, ticker VARCHAR, last_trade DATE, note VARCHAR)"
+    )
+    con.executemany(
+        "INSERT INTO ref.former_tickers VALUES (?, ?, ?, ?)",
+        [(cik, t, dt.date.fromisoformat(d), note) for cik, (t, d, note) in FORMER_TICKERS.items()],
+    )
+
+
 def _client() -> httpx.Client:
     return httpx.Client(headers={"User-Agent": settings.sec_user_agent}, timeout=60,
                         follow_redirects=True)
@@ -113,4 +149,5 @@ def build_reference(con: duckdb.DuckDBPyConnection, force_download: bool = False
         ORDER BY u.name
         """
     )
+    build_former_tickers(con)
     return con.execute("SELECT count(*) FROM ref.bdc_master").fetchone()[0]

@@ -1,4 +1,5 @@
-"""Daily prices and dividends via yfinance; NAV per share from XBRL."""
+"""Daily prices and dividends: yfinance for today's tickers, Tiingo for BDCs that no longer trade
+(Yahoo drops a ticker once it is delisted); NAV per share from XBRL."""
 from __future__ import annotations
 
 import datetime as dt
@@ -7,6 +8,9 @@ import duckdb
 import pandas as pd
 
 from soi.config import settings
+from soi.ingest.reference import DISTRIBUTION_FIXES, FORMER_TICKERS, build_former_tickers
+
+TIINGO_URL = "https://api.tiingo.com/tiingo/daily/{ticker}/prices"
 
 
 def public_tickers(con: duckdb.DuckDBPyConnection) -> list[str]:
@@ -16,15 +20,87 @@ def public_tickers(con: duckdb.DuckDBPyConnection) -> list[str]:
     return [r[0] for r in rows]
 
 
+def tiingo_frame(ticker: str, rows: list[dict]) -> pd.DataFrame:
+    """Tiingo's daily rows in the layout of market.prices. `adjClose` carries dividends and splits
+    like Yahoo's adjusted close; `close` and `volume` are as traded. The feed repeats the last
+    close without volume for some days after a merger: those are not trading days."""
+    df = pd.DataFrame(
+        {
+            "ticker": ticker,
+            "date": [dt.date.fromisoformat(r["date"][:10]) for r in rows],
+            "close": [float(r["close"]) for r in rows],
+            "adj_close": [float(r["adjClose"]) for r in rows],
+            "volume": [float(r.get("volume") or 0) for r in rows],
+            "dividend": [float(r.get("divCash") or 0) for r in rows],
+        }
+    ).sort_values("date", ignore_index=True)
+    traded = df.index[df["volume"] > 0]
+    if len(traded):
+        df = df.loc[: traded[-1]].copy()
+    return fix_distributions(df, DISTRIBUTION_FIXES.get(ticker, []))
+
+
+def fix_distributions(df: pd.DataFrame, fixes: list[tuple[str, float, str]]) -> pd.DataFrame:
+    """Take out a distribution the feed counted although the price still carried it, or put in one
+    it missed (soi.ingest.reference.DISTRIBUTION_FIXES). The feed scales every earlier adjusted
+    close by close / (close + dividend) of the ex-date; the same factor is undone or applied."""
+    for day, amount, _ in fixes:
+        on = df["date"] == dt.date.fromisoformat(day)
+        if not on.any():
+            continue
+        had = float(df.loc[on, "dividend"].iloc[0])
+        # only when the feed still looks the way the fix was written against
+        if (amount < 0 and abs(had + amount) > 0.01) or (amount > 0 and abs(had - amount) <= 0.01):
+            continue
+        close = float(df.loc[on, "close"].iloc[0])
+        factor = close / (close + abs(amount))
+        before = df["date"] < dt.date.fromisoformat(day)
+        if amount < 0:
+            df.loc[before, "adj_close"] = df.loc[before, "adj_close"] / factor
+        else:
+            df.loc[before, "adj_close"] = df.loc[before, "adj_close"] * factor
+        df.loc[on, "dividend"] = max(0.0, had + amount)
+    return df
+
+
+def _fetch_former(tickers: list[str], start: str) -> tuple[list[pd.DataFrame], list[str]]:
+    import httpx
+
+    frames: list[pd.DataFrame] = []
+    failed: list[str] = []
+    with httpx.Client(headers={"Authorization": f"Token {settings.tiingo_api_key}"}, timeout=60) as c:
+        for t in tickers:
+            try:
+                r = c.get(TIINGO_URL.format(ticker=t), params={"startDate": start, "format": "json"})
+                r.raise_for_status()
+                rows = r.json()
+            except Exception:  # noqa: BLE001
+                failed.append(t)
+                continue
+            if not rows:
+                failed.append(t)
+                continue
+            frames.append(tiingo_frame(t, rows))
+    return frames, failed
+
+
 def fetch_prices(con: duckdb.DuckDBPyConnection, tickers: list[str] | None = None,
                  start: str = "2021-01-01") -> str:
     import yfinance as yf
 
     settings.ensure_dirs()
-    tickers = tickers or public_tickers(con)
+    build_former_tickers(con)
+    former = {t for t, _, _ in FORMER_TICKERS.values()}
+    wanted = tickers or public_tickers(con) + sorted(former)
+    dead = [t for t in wanted if t in former]
     frames: list[pd.DataFrame] = []
     failed: list[str] = []
-    for t in tickers:
+    note = ""
+    if dead and settings.tiingo_api_key:
+        frames, failed = _fetch_former(dead, start)
+    elif dead:
+        note = f"; no TIINGO_API_KEY in .env, merged-away tickers not refreshed: {dead}"
+    for t in [t for t in wanted if t not in former]:
         try:
             hist = yf.Ticker(t).history(start=start, auto_adjust=False, actions=True)
         except Exception:  # noqa: BLE001
@@ -47,7 +123,7 @@ def fetch_prices(con: duckdb.DuckDBPyConnection, tickers: list[str] | None = Non
         )
         frames.append(df)
     if not frames:
-        return f"no price data fetched (failed: {failed})"
+        return f"no price data fetched (failed: {failed}){note}"
     prices = pd.concat(frames, ignore_index=True)
     prices.to_parquet(settings.raw_prices_dir / f"prices_{dt.date.today():%Y%m%d}.parquet")
     con.register("prices_df", prices)
@@ -62,7 +138,7 @@ def fetch_prices(con: duckdb.DuckDBPyConnection, tickers: list[str] | None = Non
     con.execute("INSERT INTO market.prices SELECT ticker, date, close, adj_close, volume, dividend FROM prices_df")
     build_nav(con)
     n = con.execute("SELECT count(*), count(DISTINCT ticker) FROM market.prices").fetchone()
-    return f"market.prices: {n[0]:,} rows for {n[1]} tickers; failed: {failed}"
+    return f"market.prices: {n[0]:,} rows for {n[1]} tickers; failed: {failed}{note}"
 
 
 def build_nav(con: duckdb.DuckDBPyConnection) -> None:

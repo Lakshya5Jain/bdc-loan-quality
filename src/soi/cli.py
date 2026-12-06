@@ -29,6 +29,27 @@ def ingest(
 
 
 @app.command()
+def edgar(
+    since: str | None = typer.Option(None, help="Reports filed after this date (default: the newest filing in the bulk data)"),
+    ticker: list[str] | None = typer.Option(None, help="Only these tickers"),
+):
+    """Read 10-Q / 10-K filings straight from EDGAR when the SEC's monthly data set is not out yet."""
+    import datetime as dt
+
+    from soi.db import db
+    from soi.ingest.edgar_direct import ingest_direct
+    from soi.ingest.reference import build_reference
+
+    with db() as con:
+        ciks = None
+        if ticker:
+            ciks = [r[0] for r in con.execute(
+                "SELECT cik FROM ref.bdc_master WHERE ticker IN (SELECT unnest(?))", [ticker]).fetchall()]
+        typer.echo(ingest_direct(con, since=dt.date.fromisoformat(since) if since else None, ciks=ciks, log=typer.echo))
+        build_reference(con)
+
+
+@app.command()
 def reference(force: bool = typer.Option(False, help="Re-download SEC reference files")):
     """Rebuild ref.bdc_master (BDC list + tickers)."""
     from soi.db import db
@@ -133,6 +154,36 @@ def build_neighbors_cmd():
         typer.echo(build_neighbors(con, log=typer.echo))
 
 
+@build_app.command("loanvalue")
+def build_loanvalue_cmd():
+    """Loan value estimate: chance of a sharp write-down per position, tested on later quarters."""
+    from soi.db import db
+    from soi.signals.loan_value import build_loan_value
+
+    with db() as con:
+        typer.echo(build_loan_value(con, log=typer.echo))
+
+
+@build_app.command("fundvalue")
+def build_fundvalue_cmd():
+    """Adjusted NAV per share from the loan estimate, tested on later NAV and on the stocks."""
+    from soi.db import db
+    from soi.signals.fund_value import build_fund_value
+
+    with db() as con:
+        typer.echo(build_fund_value(con, log=typer.echo))
+
+
+@build_app.command("clean")
+def build_clean_cmd():
+    """Loan clean-up kept beside the loan table: one id per borrower, industry, seniority."""
+    from soi.db import db
+    from soi.transform.loan_enrich import build_loan_enrich
+
+    with db() as con:
+        typer.echo(build_loan_enrich(con, log=typer.echo))
+
+
 @build_app.command("all")
 def build_all():
     from soi.db import db
@@ -140,6 +191,7 @@ def build_all():
     from soi.signals.forced_sellers import build_forced_sellers
     from soi.signals.fundamentals import build_fundamentals
     from soi.signals.insights import build_insights
+    from soi.signals.loan_value import build_loan_value
     from soi.signals.market import build_screen
     from soi.signals.neighbors import build_neighbors
     from soi.signals.stale_marks import build_stale_marks
@@ -147,8 +199,9 @@ def build_all():
     from soi.transform.link_loans import build_loans
 
     with db() as con:
+        # loan value reads signals.bdc_manager, which the stale-mark step builds
         for step in (build_holdings, build_loans, build_signals, build_fundamentals, build_screen, build_insights,
-                     build_stale_marks, build_forced_sellers, build_neighbors):
+                     build_stale_marks, build_forced_sellers, build_neighbors, build_loan_value):
             typer.echo(step(con))
 
 

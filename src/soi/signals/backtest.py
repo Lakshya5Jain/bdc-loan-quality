@@ -19,9 +19,13 @@ mean IC of each component over the rebalance dates already observed (at least MI
 sign-flipped so that a positive composite means "expected to outperform". No period's own
 outcome ever enters its own weights.
 
-Known limits: the universe is today's public tickers, so BDCs acquired or delisted since 2022
-are missing (survivorship); the loan risk score's weights are fitted on the whole sample, so
-wavg_risk is reported but kept out of the composite; 15 quarters is one credit cycle.
+The universe is every BDC whose shares traded at the time: today's public tickers plus the ones
+merged away since (ref.former_tickers: First Eagle, BlackRock Capital, Blue Owl III, Logan Ridge,
+Monroe), so the test is not run on the survivors only. A merged-away name is held to its last
+trading day. Only the live book (signals.strategy_latest) is limited to today's tickers.
+
+Known limits: the loan risk score's weights are fitted on the whole sample, so wavg_risk is
+reported but kept out of the composite; 15 quarters is one credit cycle.
 
 Tables: signals.bt_universe (one row per BDC per rebalance date with every signal and the
 forward return), signals.bt_periods (per signal per date), signals.bt_summary (per signal).
@@ -33,6 +37,8 @@ from dataclasses import dataclass
 
 import duckdb
 import polars as pl
+
+from soi.ingest.reference import build_former_tickers
 
 REBALANCE_LAG_DAYS = 75
 MIN_FIT_PERIODS = 4
@@ -47,6 +53,15 @@ MIN_PRICE_DAYS = 60       # trading days of price history needed before a name c
 # loan-quality input reads as perfect (Robinhood Ventures Fund II: 79 notes of $250k in startups)
 NON_LENDER_TICKERS = ("RVII",)
 _NON_LENDER_SQL = ", ".join(f"'{t}'" for t in NON_LENDER_TICKERS)
+# every lender whose shares trade or traded: today's tickers plus those merged away since.
+# `last_trade` is set for the latter only.
+LISTED_SQL = f"""(
+            SELECT cik, ticker, NULL::DATE AS last_trade FROM ref.bdc_master
+            WHERE is_public AND ticker IS NOT NULL AND ticker NOT IN ({_NON_LENDER_SQL})
+            UNION ALL
+            SELECT cik, ticker, last_trade FROM ref.former_tickers
+        )"""
+MIN_HOLD_DAYS = 20        # a position closed sooner (a merger days after the filing) is not a trade
 # the calendar quarter a fiscal period end falls in, as its last day (May 31 -> June 30)
 QTR_SQL = "last_day(date_trunc('quarter', {col}) + INTERVAL 2 MONTH)"
 
@@ -101,6 +116,7 @@ EXCLUDE_FROM_COMPOSITE = {"wavg_risk", "quality_score", "quality_trend_4q"}
 
 
 def _build_universe(con: duckdb.DuckDBPyConnection) -> None:
+    build_former_tickers(con)
     sig_cols = ",\n".join(f"{s.sql} AS {s.name}" for s in SIGNALS if not s.sql.startswith("u."))
     con.execute(
         f"""
@@ -124,14 +140,16 @@ def _build_universe(con: duckdb.DuckDBPyConnection) -> None:
                        AND px.date > d.rebal_date - INTERVAL 10 DAY ORDER BY px.date DESC LIMIT 1) AS adj_entry,
                    (SELECT close FROM px WHERE px.ticker = m.ticker AND px.date <= d.rebal_date
                        AND px.date > d.rebal_date - INTERVAL 10 DAY ORDER BY px.date DESC LIMIT 1) AS close_entry,
+                   -- a name merged away during the holding period leaves at its last close
                    (SELECT adj_close FROM px WHERE px.ticker = m.ticker AND px.date <= d.next_rebal
-                       AND px.date > d.next_rebal - INTERVAL 10 DAY ORDER BY px.date DESC LIMIT 1) AS adj_exit,
+                       AND (px.date > d.next_rebal - INTERVAL 10 DAY
+                            OR (m.last_trade IS NOT NULL AND px.date >= d.rebal_date + INTERVAL {MIN_HOLD_DAYS} DAY))
+                       ORDER BY px.date DESC LIMIT 1) AS adj_exit,
                    (SELECT adj_close FROM px WHERE px.ticker = m.ticker AND px.date <= d.rebal_date - INTERVAL 182 DAY
                        AND px.date > d.rebal_date - INTERVAL 196 DAY ORDER BY px.date DESC LIMIT 1) AS adj_6m_ago,
                    (SELECT adj_close FROM px WHERE px.ticker = m.ticker AND px.date <= d.rebal_date - INTERVAL 91 DAY
                        AND px.date > d.rebal_date - INTERVAL 105 DAY ORDER BY px.date DESC LIMIT 1) AS adj_3m_ago
-            FROM dates d CROSS JOIN ref.bdc_master m
-            WHERE m.is_public AND m.ticker IS NOT NULL AND m.ticker NOT IN ({_NON_LENDER_SQL})
+            FROM dates d CROSS JOIN {LISTED_SQL} m
         ),
         avail AS (
             SELECT cik, period AS period_end, min(filed) AS first_filed FROM core.filings
@@ -396,6 +414,7 @@ def run_event_backtest(con: duckdb.DuckDBPyConnection, log=print) -> str:
     the other names over the same window. Results are grouped by the calendar quarter of the
     period reported, so they line up with the quarterly-rebalance test.
     Tables: signals.bt_event_universe, signals.bt_event_periods, signals.bt_event_summary."""
+    build_former_tickers(con)
     con.execute(
         f"""
         CREATE OR REPLACE TABLE signals.bt_event_universe AS
@@ -404,14 +423,13 @@ def run_event_backtest(con: duckdb.DuckDBPyConnection, log=print) -> str:
             WHERE form IN ('10-Q', '10-K', '10-KT', '10-QT') GROUP BY 1, 2
         ),
         ev AS (
-            SELECT ps.cik, m.ticker, ps.period_end, {QTR_SQL.format(col="ps.period_end")} AS qtr,
+            SELECT ps.cik, m.ticker, m.last_trade, ps.period_end, {QTR_SQL.format(col="ps.period_end")} AS qtr,
                    coalesce(av.first_filed, ps.filed) AS filed,
                    lead(coalesce(av.first_filed, ps.filed)) OVER (PARTITION BY ps.cik ORDER BY ps.period_end) AS next_filed
-            FROM core.period_source ps JOIN ref.bdc_master m USING (cik)
+            FROM core.period_source ps JOIN {LISTED_SQL} m USING (cik)
             LEFT JOIN avail av ON av.cik = ps.cik AND av.period_end = ps.period_end
             JOIN signals.bdc_quarter b ON b.cik = ps.cik AND b.period_end = ps.period_end
-            WHERE m.is_public AND m.ticker IS NOT NULL AND m.ticker NOT IN ({_NON_LENDER_SQL})
-              AND b.data_ok AND b.n_debt >= 10
+            WHERE b.data_ok AND b.n_debt >= 10
               AND ps.period_end >= DATE '2022-09-30'
         ),
         px AS (SELECT ticker, date, close, adj_close FROM market.prices),
@@ -419,7 +437,10 @@ def run_event_backtest(con: duckdb.DuckDBPyConnection, log=print) -> str:
         dated AS (
             SELECT e.*,
                    (SELECT min(date) FROM px WHERE px.ticker = e.ticker AND px.date > e.filed) AS entry_date,
-                   (SELECT min(date) FROM px WHERE px.ticker = e.ticker AND px.date > e.next_filed) AS exit_date
+                   -- merged away before its next filing: held to the last trading day
+                   coalesce((SELECT min(date) FROM px WHERE px.ticker = e.ticker AND px.date > e.next_filed),
+                            CASE WHEN e.last_trade IS NOT NULL
+                                 THEN (SELECT max(date) FROM px WHERE px.ticker = e.ticker) END) AS exit_date
             FROM ev e
         ),
         priced AS (
@@ -471,7 +492,8 @@ def run_event_backtest(con: duckdb.DuckDBPyConnection, log=print) -> str:
             LEFT JOIN signals.bdc_fundamentals f ON f.cik = p.cik AND f.period_end = p.period_end
             JOIN bench bn ON bn.cik = p.cik AND bn.period_end = p.period_end
         )
-        SELECT * FROM sig WHERE adj_entry > 0 AND adj_exit > 0 AND hold_days BETWEEN 20 AND 200
+        SELECT * EXCLUDE (last_trade) FROM sig
+        WHERE adj_entry > 0 AND adj_exit > 0 AND hold_days BETWEEN {MIN_HOLD_DAYS} AND 200
           AND dollar_vol >= {MIN_DOLLAR_VOLUME}
           -- the stock must have been trading when the filing landed: a name that listed months
           -- later would otherwise "enter" on its IPO day with a filing it could not have traded on
