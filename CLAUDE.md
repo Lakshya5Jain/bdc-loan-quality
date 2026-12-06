@@ -194,7 +194,7 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   `core.borrower_industry` (the industry lenders write in the description, one sector per borrower, shared by all its
   lenders), `core.loan_seniority` (description, else another manager's label at the same margin, else assumed first
   lien where the fund's own totals by type are 90%+ first lien: Blackstone, HPS), `core.loan_flags_clean`, and the
-  view `signals.loan_clean`. September 2026, loans of $1m+: 8,343 names -> 7,741 borrowers; industry on 78% of loan
+  view `signals.loan_clean`. September 2026, loans of $1m+: 8,343 names -> 7,796 borrowers; industry on 78% of loan
   dollars (was 1%); seniority on 97% (was 73%). `signals/loan_value.py` reads `signals.loan_clean` when it exists.
 - A flag on nearly every loan of a fund is a misread note or column label, not a fact: AGL Private Credit Income
   showed all 61 loans as non-accrual in June 2026 (valued at 100), StepStone Private Credit 99% as PIK (a
@@ -218,11 +218,19 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
 - Loans under pressure (`signals/pressure.py`, `signals.pressure_borrowers / _holders / _lenders / _history`): one row
   per borrower from each lender's newest report. Troubled = 30%+ of what lenders hold is below 80 cents or not paying;
   slipping = below 90 on average or down 5+ cents in six months; at risk = still 90+ (and not above 102) with a 15%+
-  model chance of a ten-cent cut. Loan funds, JVs and CLOs are set aside as `vehicle`. September 2026: 520 troubled
-  ($22bn), 317 slipping ($19bn), 119 at risk ($9bn). The same sorting on seven past quarters: 41% of slipping and 23%
+  model chance of a ten-cent cut. Loan funds, JVs and CLOs are set aside as `vehicle`. September 2026: 523 troubled
+  ($22bn), 318 slipping ($19bn), 117 at risk ($9bn). The same sorting on seven past quarters: 41% of slipping and 23%
   of at-risk borrowers were troubled within a year, against 3% of steady ones, in every quarter
   (`pressure_history`; only chances from fits that had not seen the outcome). A lender is "under pressure" when
   `signals.forced_seller` flags it; nothing shows that such lenders sell.
+- The list as of the September 2025 reports, checked name by name (December 2026): of the 20 largest slipping or
+  at-risk borrowers ($9.4bn), 11 were troubled or restructured within a year, 6 about the same, 3 recovered; of all
+  327 flagged, half the names and 56% of the dollars. It missed half of the dollars that became troubled ($10.9bn of
+  $22.6bn), three quarters of them valued 97+ at the time (Cornerstone OnDemand, Kaseya, Pluralsight). Every line of
+  the 20 equals the tagged figure in the lender's filing. Two things that check found: one-word leftovers must not
+  merge names ("Atlas" was four companies: a single word now needs the same loan terms at two lenders, and generic
+  keys like "finco" never join), and value / cost hides a restructuring (Medallia: $1.9bn at 84 cents became
+  $0.5bn at 100 after the lenders took control), so an outcome must look at the amount still lent as well.
 - Adjusted NAV per share (`signals/fund_value.py`, `signals.fv_funds`) = NAV per share x (1 + expected change of the
   scored loans in dollars / net assets). Tested December 2026 on the filings of June 2024 - March 2026: price against
   adjusted NAV ranks the names like plain price / NAV (rank correlation 0.99; the adjustment is ~2% of NAV, discounts

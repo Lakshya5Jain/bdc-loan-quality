@@ -60,6 +60,13 @@ def clean_key(issuer_norm: str) -> str:
     return out if len(out) >= 3 else issuer_norm
 
 
+def generic(key: str) -> bool:
+    """A key that names no company: a heading leftover, a vehicle word on its own ("finco"), one or two letters.
+    Such keys once joined Aspect Software, Nearmap and an Atlas vehicle through the word "finco"."""
+    toks = key.split()
+    return len(key) <= 2 or bool(JUNK_RE.search(key)) or all(t in VEHICLE_WORDS or t in ROMAN for t in toks)
+
+
 class Groups:
     """Union-find over borrower keys that remembers which rule joined two of them."""
 
@@ -108,20 +115,36 @@ def build_borrower_map(con: duckdb.DuckDBPyConnection, log=print) -> dict:
     keys = con.execute("SELECT issuer_norm, arg_max(issuer_name, coalesce(cost, 0)) AS name, count(*) AS n FROM lq GROUP BY 1").fetchall()
     g = Groups()
     stats: Counter = Counter()
-    # 1. the same words
+    # 1. the same words. When one word is all that is left ("Atlas" from Atlas Borrower, Atlas Purchaser,
+    #    Atlas US Finco, Atlas Bidco Pty: four companies), the names must also be held on the same terms by
+    #    two lenders in the same quarter; names that differ only by a repeated word need no such proof
     by_clean: dict[str, list[str]] = defaultdict(list)
     for k, _, _ in keys:
         by_clean[clean_key(k)].append(k)
-    for same in by_clean.values():
-        for other in same[1:]:
-            stats["tokens"] += g.join(same[0], other, "tokens")
-    known = {clean_key(k): k for k, _, _ in keys}
+    doubtful = [(ck, k) for ck, same in by_clean.items() if len(same) > 1 and " " not in ck for k in same]
+    con.register("doubt_frame", pd.DataFrame(doubtful, columns=["clean", "issuer_norm"]))
+    proven = set(con.execute("""
+        WITH k AS (SELECT d.clean, r.issuer_norm, r.qtr, r.cik, r.spread, r.mark, r.maturity
+                   FROM rel r JOIN doubt_frame d USING (issuer_norm) WHERE r.cost >= 1e6 AND r.spread IS NOT NULL)
+        SELECT DISTINCT a.issuer_norm, b.issuer_norm
+        FROM k a JOIN k b ON b.clean = a.clean AND b.qtr = a.qtr AND b.cik <> a.cik AND b.issuer_norm <> a.issuer_norm
+             AND abs(a.spread - b.spread) <= 0.0005 AND abs(a.mark - b.mark) <= 0.01
+             AND (a.maturity IS NULL OR b.maturity IS NULL OR a.maturity = b.maturity)""").fetchall())
+    con.unregister("doubt_frame")
+    for ck, same in by_clean.items():
+        for i, other in enumerate(same[1:], 1):
+            for first in same[:i]:
+                if " " in ck or set(first.split()) == set(other.split()) or (first, other) in proven or (other, first) in proven:
+                    stats["tokens"] += g.join(first, other, "tokens")
+                    break
+    # an alias may point at a name only when that name means one borrower
+    known = {ck: same[0] for ck, same in by_clean.items() if len({g.find(k) for k in same}) == 1 and not generic(ck)}
     # 2. dba / formerly known as
     names = con.execute("SELECT DISTINCT issuer_norm, identifier FROM lq WHERE identifier LIKE '%(%'").fetchall()
     for k, name in names:
         for alias in ALIAS_RE.findall(name or ""):
             a = clean_key(normalize_issuer(alias))
-            if a in known and len(a) >= 5 and not JUNK_RE.search(a) and not JUNK_RE.search(k):
+            if a in known and len(a) >= 4 and not generic(a) and not generic(k):
                 stats["alias"] += g.join(k, known[a], "alias", max_size=6)
     # 3. a lender's position ends and one of the same size and margin starts under a new name. Sizes repeat
     #    (many loans are $10.0m at S+5.00%), so the pair must also be seen at a second lender, share a word,
@@ -145,7 +168,7 @@ def build_borrower_map(con: duckdb.DuckDBPyConnection, log=print) -> dict:
         FROM m WHERE n_new = 1 AND n_old = 1 GROUP BY 1, 2""").fetchall()
     for old, new, lenders, same_terms in pairs:
         shared = {t for t in old.split() if len(t) >= 4} & set(new.split())
-        if JUNK_RE.search(old) or JUNK_RE.search(new):
+        if generic(old) or generic(new):
             continue
         if lenders >= 2 or shared or same_terms:
             stats["rename"] += g.join(old, new, "rename", max_size=5)
@@ -161,7 +184,7 @@ def build_borrower_map(con: duckdb.DuckDBPyConnection, log=print) -> dict:
              AND abs(a.spread - b.spread) <= 0.0005 AND abs(a.mark - b.mark) <= 0.01
              AND (a.maturity IS NULL OR b.maturity IS NULL OR a.maturity = b.maturity)""").fetchall()
     for a, b in pref:
-        if JUNK_RE.search(a) or JUNK_RE.search(b):
+        if generic(a) or generic(b):
             continue
         if " " in a or starts[a.split()[0]] <= 2:
             stats["prefix"] += g.join(a, b, "prefix", max_size=5)
