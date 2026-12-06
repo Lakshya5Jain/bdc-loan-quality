@@ -748,3 +748,25 @@ def test_fund_value_tables(con):
         "ON s.period_end = f.qtr WHERE f.input = 'health' AND f.floor = 100000 AND f.sample = '6m'"
     ).fetchone()[0]
     assert diff is not None and diff < 0.02
+
+
+def test_loans_under_pressure_tables(con):
+    if not table_exists(con, "signals", "pressure_borrowers"):
+        pytest.skip("loans under pressure not built (uv run soi build pressure)")
+    statuses = {r[0] for r in con.execute("SELECT DISTINCT status FROM signals.pressure_borrowers").fetchall()}
+    assert statuses <= {"troubled", "slipping", "at risk", "steady", "vehicle"} and {"troubled", "slipping", "at risk"} <= statuses
+    # the sorting holds row by row, and a borrower's holders add up to its total
+    wrong = con.execute(
+        "SELECT count(*) FROM signals.pressure_borrowers WHERE (status = 'troubled' AND bad_share < 0.3) "
+        "OR (status = 'at risk' AND (chance < 0.15 OR mark < 0.9 OR bad_share >= 0.3)) "
+        "OR (status = 'steady' AND bad_share >= 0.3)").fetchone()[0]
+    assert wrong == 0
+    off = con.execute(
+        "SELECT count(*) FROM signals.pressure_borrowers b JOIN (SELECT borrower_id, sum(lent) AS lent, count(*) AS n "
+        "FROM signals.pressure_holders GROUP BY 1) h USING (borrower_id) "
+        "WHERE abs(h.lent - b.lent) > 1 OR h.n <> b.n_lenders").fetchone()[0]
+    assert off == 0
+    # past lists: the worse the group, the more of it was troubled a year later
+    rate = dict(con.execute(
+        "SELECT status, sum(borrowers * troubled_within_a_year) / sum(borrowers) FROM signals.pressure_history GROUP BY 1").fetchall())
+    assert rate["slipping"] > 5 * rate["steady"] and rate["at risk"] > 3 * rate["steady"]

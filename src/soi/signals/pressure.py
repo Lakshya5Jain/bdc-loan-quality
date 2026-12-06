@@ -1,0 +1,213 @@
+"""Loans under pressure: one row per borrower, with every lender that holds it.
+
+Built on the positions and the drop chance of soi.signals.loan_value (debt of $1m or more, one
+borrower id per company from soi.transform.loan_enrich). "Today" is each lender's newest report
+within 135 days of the newest one in the data.
+
+A borrower is
+  troubled   when 30% or more of what lenders hold in it is valued below 80 cents or not paying
+  slipping   when it is valued below 90 cents on average, or lost 5 cents or more in six months
+  at risk    when it is still valued at 90+ but the model gives a 15%+ chance of a 10-cent cut
+             within a year
+  steady     otherwise
+A lender is "under pressure" when soi.signals.forced_sellers flags its latest quarter (little room
+under the 150% asset-coverage minimum, or close to it with bad loans rising): it may have to sell,
+which nothing here proves it does.
+
+Tables (all new):
+  signals.pressure_borrowers  today's status, totals, range of values across lenders, signs
+  signals.pressure_holders    each lender in each borrower today: amount, value, change, chance
+  signals.pressure_lenders    each lender today: how much of its loans sits in each group
+  signals.pressure_history    the same sorting applied to past quarters and what happened to each
+                              group over the following year (the check that the list means something)
+"""
+from __future__ import annotations
+
+import math
+import re
+
+import duckdb
+
+BAD_MARK = 0.80
+TROUBLED_SHARE = 0.30
+SLIPPING_MARK = 0.90
+SLIPPING_CUT = -0.05
+AT_RISK_CHANCE = 0.15
+RECENT_DAYS = 135
+# interests in the lender's own loan funds and securitisations are not borrowers
+VEHICLE_RE = re.compile(r"\b(senior loan (program|fund)|direct lending program|loan (fund|program)|credit fund|clo\b|cdo\b|"
+                        r"joint venture|funds and vehicles|credit opportunities partners|collateralized|securitization|"
+                        r"treasury|money market)", re.IGNORECASE)
+MAX_AT_RISK_MARK = 1.02          # a loan carried above cost was restructured: its "value" is not a health reading
+
+STATUS_SQL = f"""CASE WHEN bad_share >= {TROUBLED_SHARE} THEN 'troubled'
+                     WHEN mark < {SLIPPING_MARK} OR chg_2q <= {SLIPPING_CUT} THEN 'slipping'
+                     WHEN chance >= {AT_RISK_CHANCE} AND mark <= {MAX_AT_RISK_MARK} THEN 'at risk'
+                     ELSE 'steady' END"""
+
+
+def status_of(bad_share: float, mark: float, chg_2q: float | None, chance: float | None) -> str:
+    """The same sorting as STATUS_SQL, for one borrower."""
+    if bad_share >= TROUBLED_SHARE:
+        return "troubled"
+    if mark < SLIPPING_MARK or (chg_2q is not None and chg_2q <= SLIPPING_CUT):
+        return "slipping"
+    if chance is not None and chance >= AT_RISK_CHANCE and mark <= MAX_AT_RISK_MARK:
+        return "at risk"
+    return "steady"
+
+
+def _num(v) -> float | None:
+    """A number, or None when it is missing (a data frame gives NaN)."""
+    return None if v is None or (isinstance(v, float) and math.isnan(v)) else float(v)
+
+
+def signs(row: dict) -> str:
+    """The reasons a borrower is on the list, in plain words, most telling first."""
+    out: list[str] = []
+    if row.get("bad_share", 0) >= TROUBLED_SHARE:
+        out.append(f"{row['bad_share']:.0%} of it valued below 80 cents or not paying")
+    chg = _num(row.get("chg_2q"))
+    if chg is not None and chg <= -0.03:
+        out.append(f"cut {abs(chg) * 100:.0f} cents in six months")
+    if row.get("pik_share", 0) >= 0.5:
+        out.append("carries paid-in-kind interest")
+    lo, hi = row.get("mark_low"), row.get("mark_high")
+    if lo is not None and hi is not None and row.get("n_lenders", 1) >= 2 and hi - lo >= 0.05:
+        out.append(f"lenders value it from {lo * 100:.0f} to {hi * 100:.0f} cents")
+    if row.get("junior_share", 0) >= 0.5:
+        out.append("junior debt")
+    margin = _num(row.get("margin"))
+    if margin is not None and margin >= 0.075:
+        out.append(f"margin {margin * 100:.1f}%")
+    if row.get("n_pressured", 0) >= 1:
+        out.append(f"{int(row['n_pressured'])} holder{'s' if row['n_pressured'] > 1 else ''} under pressure")
+    return "; ".join(out)
+
+
+def _aggregate(where: str, chance_fit: str | None = None, by_quarter: bool = True) -> str:
+    """Borrower rows from the positions that pass `where`: per calendar quarter, or one row each
+    when the positions are every lender's newest report. `chance_fit` keeps only that kind of fit."""
+    fit = f"AND p.fit = '{chance_fit}'" if chance_fit else ""
+    qtr, group = ("x.qtr", "GROUP BY 1, 2") if by_quarter else ("max(x.qtr) AS qtr", "GROUP BY 1")
+    return f"""
+        SELECT x.issuer_norm AS borrower_id, {qtr}, arg_max(x.issuer_name, x.cost) AS borrower, max(x.sector) AS sector,
+               sum(x.cost) AS lent, sum(x.fair_value) AS value, sum(x.fair_value) / sum(x.cost) AS mark,
+               count(DISTINCT x.cik) AS n_lenders, count(DISTINCT coalesce(g.manager, x.cik::VARCHAR)) AS n_managers,
+               min(x.mark) AS mark_low, max(x.mark) AS mark_high,
+               coalesce(sum(x.cost) FILTER (WHERE x.mark < {BAD_MARK} OR x.na_share >= 0.5), 0) / sum(x.cost) AS bad_share,
+               sum(x.cost * x.pik_share) / sum(x.cost) AS pik_share,
+               coalesce(sum(x.cost) FILTER (WHERE x.lien = 'junior'), 0) / sum(x.cost) AS junior_share,
+               sum(x.cost * x.spread) FILTER (WHERE x.spread IS NOT NULL)
+                   / nullif(sum(x.cost) FILTER (WHERE x.spread IS NOT NULL), 0) AS margin,
+               sum(x.cost * (x.mark - x.mark_p1)) FILTER (WHERE x.mark_p1 IS NOT NULL)
+                   / nullif(sum(x.cost) FILTER (WHERE x.mark_p1 IS NOT NULL), 0) AS chg_1q,
+               sum(x.cost * (x.mark - x.mark_p2)) FILTER (WHERE x.mark_p2 IS NOT NULL)
+                   / nullif(sum(x.cost) FILTER (WHERE x.mark_p2 IS NOT NULL), 0) AS chg_2q,
+               sum(x.cost * p.drop_chance) FILTER (WHERE x.mark >= {BAD_MARK} AND p.drop_chance IS NOT NULL)
+                   / nullif(sum(x.cost) FILTER (WHERE x.mark >= {BAD_MARK} AND p.drop_chance IS NOT NULL), 0) AS chance
+        FROM signals.lv_positions x
+        LEFT JOIN signals.lv_predictions p ON p.horizon = '1y' AND p.cik = x.cik AND p.issuer_norm = x.issuer_norm
+             AND p.lien = x.lien AND p.period_end = x.period_end {fit}
+        LEFT JOIN signals.bdc_manager g ON g.cik = x.cik
+        WHERE {where}
+        {group}"""
+
+
+def build_pressure(con: duckdb.DuckDBPyConnection, log=print) -> str:
+    newest = con.execute("SELECT max(period_end) FROM signals.lv_positions").fetchone()[0]
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE pr_now AS      -- each lender's newest report, if recent
+        SELECT cik, max(period_end) AS period_end FROM signals.lv_positions GROUP BY 1
+        HAVING max(period_end) >= DATE '{newest}' - INTERVAL {RECENT_DAYS} DAY""")
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE pr_pressed AS  -- lenders with little room under the leverage limit
+        SELECT cik, arg_max(flagged OR near_limit, period_end) AS pressed, arg_max(distance_pts, period_end) AS room_pts
+        FROM signals.forced_seller GROUP BY 1""")
+    # ---- holders today
+    con.execute("""
+        CREATE OR REPLACE TABLE signals.pressure_holders AS
+        WITH h AS (
+            SELECT x.issuer_norm AS borrower_id, x.cik, any_value(x.period_end) AS period_end,
+                   sum(x.cost) AS lent, sum(x.fair_value) AS value, sum(x.fair_value) / sum(x.cost) AS mark,
+                   sum(x.cost * (x.mark - x.mark_p1)) FILTER (WHERE x.mark_p1 IS NOT NULL)
+                       / nullif(sum(x.cost) FILTER (WHERE x.mark_p1 IS NOT NULL), 0) AS chg_1q,
+                   sum(x.cost * (x.mark - x.mark_p2)) FILTER (WHERE x.mark_p2 IS NOT NULL)
+                       / nullif(sum(x.cost) FILTER (WHERE x.mark_p2 IS NOT NULL), 0) AS chg_2q,
+                   sum(x.cost * x.pik_share) / sum(x.cost) AS pik_share, sum(x.cost * x.na_share) / sum(x.cost) AS not_paying_share,
+                   CASE WHEN sum(x.cost) FILTER (WHERE x.lien = 'first') >= 0.5 * sum(x.cost) THEN 'first lien'
+                        WHEN sum(x.cost) FILTER (WHERE x.lien = 'junior') >= 0.5 * sum(x.cost) THEN 'junior' ELSE 'other' END AS seniority,
+                   sum(x.cost * p.drop_chance) FILTER (WHERE p.drop_chance IS NOT NULL)
+                       / nullif(sum(x.cost) FILTER (WHERE p.drop_chance IS NOT NULL), 0) AS chance
+            FROM signals.lv_positions x JOIN pr_now n USING (cik, period_end)
+            LEFT JOIN signals.lv_predictions p ON p.horizon = '1y' AND p.cik = x.cik AND p.issuer_norm = x.issuer_norm
+                 AND p.lien = x.lien AND p.period_end = x.period_end
+            GROUP BY 1, 2
+        ),
+        o AS (SELECT borrower_id, sum(lent) AS lent_all, sum(value) AS value_all FROM h GROUP BY 1)
+        SELECT h.borrower_id, h.cik, m.name AS lender, m.ticker, coalesce(m.is_public, FALSE) AS traded,
+               coalesce(g.manager, h.cik::VARCHAR) AS manager, h.period_end, h.lent, h.value, h.mark, h.chg_1q, h.chg_2q,
+               h.pik_share, h.not_paying_share, h.seniority, h.chance,
+               h.mark - (o.value_all - h.value) / nullif(o.lent_all - h.lent, 0) AS gap_to_others,
+               coalesce(pp.pressed, FALSE) AS under_pressure, pp.room_pts
+        FROM h JOIN o USING (borrower_id) LEFT JOIN ref.bdc_master m USING (cik)
+        LEFT JOIN signals.bdc_manager g USING (cik) LEFT JOIN pr_pressed pp USING (cik)""")
+    # ---- borrowers today
+    b = con.execute(f"""
+        WITH agg AS ({_aggregate("(x.cik, x.period_end) IN (SELECT cik, period_end FROM pr_now)", by_quarter=False)}),
+        hp AS (SELECT borrower_id, count(*) FILTER (WHERE under_pressure) AS n_pressured,
+                      string_agg(DISTINCT ticker, ', ' ORDER BY ticker) FILTER (WHERE traded) AS traded_holders,
+                      string_agg(DISTINCT coalesce(ticker, lender), ', ') FILTER (WHERE under_pressure) AS pressured_holders
+               FROM signals.pressure_holders GROUP BY 1)
+        SELECT a.*, {STATUS_SQL} AS status, hp.n_pressured, hp.traded_holders, hp.pressured_holders
+        FROM agg a LEFT JOIN hp USING (borrower_id)""").df()
+    b["is_vehicle"] = b["borrower"].fillna("").map(lambda s: bool(VEHICLE_RE.search(s)))
+    b.loc[b["is_vehicle"], "status"] = "vehicle"
+    b["signs"] = [signs(r) for r in b.to_dict("records")]
+    con.register("pb_frame", b)
+    con.execute("CREATE OR REPLACE TABLE signals.pressure_borrowers AS SELECT * FROM pb_frame")
+    con.unregister("pb_frame")
+    con.execute("""
+        CREATE OR REPLACE TABLE signals.pressure_lenders AS
+        SELECT h.cik, any_value(h.lender) AS lender, any_value(h.ticker) AS ticker, any_value(h.traded) AS traded,
+               any_value(h.manager) AS manager, any_value(h.period_end) AS period_end, any_value(h.under_pressure) AS under_pressure,
+               sum(h.lent) AS lent, count(*) AS borrowers,
+               coalesce(sum(h.lent) FILTER (WHERE b.status = 'troubled'), 0) AS lent_troubled,
+               coalesce(sum(h.lent) FILTER (WHERE b.status = 'slipping'), 0) AS lent_slipping,
+               coalesce(sum(h.lent) FILTER (WHERE b.status = 'at risk'), 0) AS lent_at_risk,
+               coalesce(sum(h.lent) FILTER (WHERE b.status IN ('troubled', 'slipping', 'at risk')), 0) / sum(h.lent) AS share_under_pressure,
+               -- where the lender sits against the others on loans they share that are under pressure
+               sum(h.lent * h.gap_to_others) FILTER (WHERE b.status IN ('troubled', 'slipping') AND h.gap_to_others IS NOT NULL)
+                   / nullif(sum(h.lent) FILTER (WHERE b.status IN ('troubled', 'slipping') AND h.gap_to_others IS NOT NULL), 0) AS gap_on_pressured
+        FROM signals.pressure_holders h JOIN signals.pressure_borrowers b USING (borrower_id)
+        WHERE b.status <> 'vehicle' GROUP BY 1""")
+    # ---- the same sorting on past quarters, and the year that followed. Only chances from a fit that had not seen
+    #      the outcome are used; a past quarter with none has nobody "at risk"
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE pr_panel AS
+        SELECT *, {STATUS_SQL} AS status FROM ({_aggregate("TRUE", "walk-forward")})""")
+    con.execute(f"""
+        CREATE OR REPLACE TABLE signals.pressure_history AS
+        WITH tested AS (SELECT DISTINCT qtr FROM signals.lv_predictions WHERE horizon = '1y' AND fit = 'walk-forward'),
+        f AS (
+            SELECT a.borrower_id, a.qtr, a.status, a.lent, a.mark,
+                   bool_or(b.bad_share >= {TROUBLED_SHARE}) AS troubled_later,
+                   arg_max(b.mark, b.qtr) AS mark_last, max(b.qtr) AS last_seen
+            FROM pr_panel a JOIN tested t USING (qtr)
+            LEFT JOIN pr_panel b ON b.borrower_id = a.borrower_id AND b.qtr > a.qtr AND b.qtr <= a.qtr + INTERVAL 370 DAY
+            WHERE a.qtr + INTERVAL 360 DAY <= (SELECT max(qtr) FROM pr_panel)
+              AND NOT regexp_matches(coalesce(a.borrower, ''), '(?i)senior loan (program|fund)|direct lending program|clo |joint venture')
+            GROUP BY 1, 2, 3, 4, 5
+        )
+        SELECT qtr, status, count(*) AS borrowers, sum(lent) AS lent,
+               avg(coalesce(troubled_later, FALSE)::INT) AS troubled_within_a_year,
+               avg((last_seen IS NULL OR last_seen < qtr + INTERVAL 300 DAY)::INT) AS left_within_a_year,
+               sum(lent * (coalesce(mark_last, mark) - mark)) / sum(lent) AS value_change
+        FROM f GROUP BY 1, 2""")
+    n = con.execute("SELECT status, count(*), round(sum(lent) / 1e9, 1) FROM signals.pressure_borrowers GROUP BY 1 ORDER BY 3 DESC").fetchall()
+    h = con.execute("""SELECT status, sum(borrowers), sum(borrowers * troubled_within_a_year) / sum(borrowers)
+                       FROM signals.pressure_history GROUP BY 1 ORDER BY 3 DESC""").fetchall()
+    log(f"  today: {[(s, int(c), float(bn)) for s, c, bn in n]}")
+    log(f"  past lists, troubled within a year: {[(s, int(c), round(float(r), 3)) for s, c, r in h]}")
+    return (f"loans under pressure ({newest}): " + ", ".join(f"{int(c):,} {s}" for s, c, _ in n if s not in ('steady', 'vehicle'))
+            + f"; {con.execute('SELECT count(*) FROM signals.pressure_holders').fetchone()[0]:,} lender-borrower rows")

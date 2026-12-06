@@ -26,6 +26,7 @@ uv run soi build lab               # strategy variants (floors, borrow cost, res
 uv run soi build stale|forced|neighbors   # stale marks, forced-seller flags, neighbours of distress (also in build all)
 uv run soi build clean             # loan clean-up beside the loan table: borrower ids, industry, seniority, flag misreads (run before loanvalue)
 uv run soi build loanvalue         # loan value estimate: chance of a ten-point write-down per position (also in build all, ~1.5 min)
+uv run soi build pressure          # loans under pressure: troubled / slipping / at-risk borrowers with every lender (needs clean + loanvalue)
 uv run soi build fundvalue         # adjusted NAV per share from the loan estimate + its stock test; needs loanvalue and backtest first
 uv run soi serve                   # or: uv run uvicorn api.main:app --port 8000
 npm --prefix web run dev           # http://localhost:5173
@@ -174,7 +175,8 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   `signals.migration`, `signals.borrower_marks`, `signals.bdc_generosity`, `market.prices`, `market.nav`,
   `market.screen`, `signals.bdc_fundamentals` (NII, coverage, leverage, NAV trend), `signals.bt_*` (backtest),
   `signals.stale_*` (lender disagreement, generosity), `signals.lab_*` (strategy variants), `signals.forced_seller*`
-  (asset coverage flags), `signals.nbr_*` (neighbours of distress), `signals.lv_*` (loan value estimate), `signals.fv_*` (adjusted NAV per share and its stock test). All additive:
+  (asset coverage flags), `signals.nbr_*` (neighbours of distress), `signals.lv_*` (loan value estimate), `signals.fv_*` (adjusted NAV per share and its stock test), `signals.pressure_*`
+  (loans under pressure). All additive:
   the default strategy tables never change.
 - Loan value estimate (`signals/loan_value.py`): a position is lender x borrower (`issuer_norm`) x lien group, tranches
   added up, cost >= $1m (the tiny undrawn lines fold into their loan). `signals.lv_predictions.drop_chance` is the chance
@@ -213,6 +215,14 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   capital were added as the test model `capital` (some lender values some of its debt lower, any seniority; its
   equity carried below cost): pair accuracy +0.3 points at one year (better in 5 of 7 quarters) and +0.4 at six
   months (8 of 11). Not yet the main model.
+- Loans under pressure (`signals/pressure.py`, `signals.pressure_borrowers / _holders / _lenders / _history`): one row
+  per borrower from each lender's newest report. Troubled = 30%+ of what lenders hold is below 80 cents or not paying;
+  slipping = below 90 on average or down 5+ cents in six months; at risk = still 90+ (and not above 102) with a 15%+
+  model chance of a ten-cent cut. Loan funds, JVs and CLOs are set aside as `vehicle`. September 2026: 520 troubled
+  ($22bn), 317 slipping ($19bn), 119 at risk ($9bn). The same sorting on seven past quarters: 41% of slipping and 23%
+  of at-risk borrowers were troubled within a year, against 3% of steady ones, in every quarter
+  (`pressure_history`; only chances from fits that had not seen the outcome). A lender is "under pressure" when
+  `signals.forced_seller` flags it; nothing shows that such lenders sell.
 - Adjusted NAV per share (`signals/fund_value.py`, `signals.fv_funds`) = NAV per share x (1 + expected change of the
   scored loans in dollars / net assets). Tested December 2026 on the filings of June 2024 - March 2026: price against
   adjusted NAV ranks the names like plain price / NAV (rank correlation 0.99; the adjustment is ~2% of NAV, discounts

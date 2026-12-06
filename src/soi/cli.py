@@ -184,6 +184,16 @@ def build_clean_cmd():
         typer.echo(build_loan_enrich(con, log=typer.echo))
 
 
+@build_app.command("pressure")
+def build_pressure_cmd():
+    """Loans under pressure: troubled, slipping and at-risk borrowers with every lender that holds them."""
+    from soi.db import db
+    from soi.signals.pressure import build_pressure
+
+    with db() as con:
+        typer.echo(build_pressure(con, log=typer.echo))
+
+
 @build_app.command("all")
 def build_all():
     from soi.db import db
@@ -194,14 +204,18 @@ def build_all():
     from soi.signals.loan_value import build_loan_value
     from soi.signals.market import build_screen
     from soi.signals.neighbors import build_neighbors
+    from soi.signals.pressure import build_pressure
     from soi.signals.stale_marks import build_stale_marks
     from soi.transform.holdings import build_holdings
     from soi.transform.link_loans import build_loans
+    from soi.transform.loan_enrich import build_loan_enrich
 
     with db() as con:
-        # loan value reads signals.bdc_manager, which the stale-mark step builds
+        # the loan clean-up and the loan value read signals.bdc_manager, which the stale-mark step builds;
+        # loans under pressure reads the loan value and the forced-seller flags
         for step in (build_holdings, build_loans, build_signals, build_fundamentals, build_screen, build_insights,
-                     build_stale_marks, build_forced_sellers, build_neighbors, build_loan_value):
+                     build_stale_marks, build_forced_sellers, build_neighbors, build_loan_enrich, build_loan_value,
+                     build_pressure):
             typer.echo(step(con))
 
 
