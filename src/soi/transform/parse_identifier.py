@@ -46,10 +46,10 @@ INSTRUMENT_RULES: list[tuple[str, bool, list[str]]] = [
         r"\bcredit facility\b", r"\bline of credit\b", r"\btl[ab]?\b", r"\bnotes?\b",
         r"\bdebt\b", r"\bsecured\b",
     ]),
-    ("structured", True, [
-        r"\bclo\b", r"\bcollateralized\b", r"\bstructured\b", r"\basset[- ]backed\b",
-        r"\bjoint venture\b", r"\bjv\b", r"\bsdlp\b", r"\bslf\b", r"\bfund\b",
-    ]),
+    ("structured", True, [r"\bclo\b", r"\bcollateralized\b", r"\bstructured\b", r"\basset[- ]backed\b", r"\bABS\b"]),
+    # an interest in a joint venture or a fund (FS KKR's Credit Opportunities Partners JV, a money
+    # market fund) is not a loan: counted as debt only when the row carries a rate (holdings.py)
+    ("fund", False, [r"\bjoint ventures?\b", r"\bjv\b", r"\bsdlp\b", r"\bslf\b", r"\bfunds?\b"]),
 ]
 _COMPILED_RULES = [(t, d, [re.compile(p, re.IGNORECASE) for p in ps]) for t, d, ps in INSTRUMENT_RULES]
 
@@ -83,6 +83,9 @@ STRONG_SUFFIX_RE = re.compile(
 # Category / heading phrases that filers prepend to identifiers. Stripped from the start
 # of a token repeatedly.
 CATEGORY_PHRASES = [
+    r"investments? at fair value", r"(ncna|nca|ca) (debt|equity) inv\.?",
+    r"(preferred|common) equity/partnership interests(/warrants)?",
+    r"common equity(/equity interests)?/warrants", r"of net assets", r"flss", r"slss",
     r"investments?( in)?", r"portfolio( companies| investments?)?", r"debt( investments?| securities)?",
     r"equity( investments?| securities| interests?)?", r"senior (secured )?(loans?|debt)",
     r"(first|second|1st|2nd)[- ]?lien(/(senior )?secured( loans?| debt)?|/last[- ]out unitranche|/unitranche)?( (debt|loans?|secured debt))?",
@@ -98,7 +101,7 @@ CATEGORY_PHRASES = [
     r"debt and equity investments?", r"inv\.? in (ncna|nca|ca|c|na) prtfl comp", r"prtfl comp",
     r"flsd", r"slsd", r"sd", r"pe", r"ce",
     r"structured finance securities",
-    r"portfolio company", r"issuer", r"company", r"investment",
+    r"portfolio company", r"issuer", r"company", r"investment", r"joint ventures?",
     r"united states( of america)?", r"u\.?s\.?a?\b", r"canada", r"united kingdom", r"europe",
     r"australia", r"netherlands", r"germany", r"france", r"luxembourg", r"cayman islands",
     r"ireland", r"jersey", r"international", r"domestic", r"foreign",
@@ -176,13 +179,24 @@ INDUSTRY_VOCAB_DEFAULT: tuple[str, ...] = (
     "Specialty Finance", "Financial Services: Insurance", "Business Products & Services",
     "Consumer Products & Services", "Healthcare Products & Services", "Technology & Telecommunications",
     "Cannabis",
+    "High Tech", "Healthcare, Education and Childcare", "Chemicals, Plastics and Rubber",
+    "Beverage, Food and Tobacco", "Buildings and Real Estate", "Diversified/Conglomerate Service",
+    "Diversified/Conglomerate Manufacturing", "Personal, Food and Miscellaneous Services",
+    "Leisure, Amusement, Motion Pictures, Entertainment", "Printing and Publishing", "Retail Stores",
+    "Cargo Transport", "Broadcasting and Entertainment", "Containers, Packaging and Glass",
+    "Hotels, Motels, Inns and Gaming", "Personal and Non-Durable Consumer Products",
 )
+
+
+# "Aerospace & Defense" and "Aerospace and Defense" are the same heading
+_AND_RE = re.compile(r"\\ (?:\\&|and)\\ ")
 
 
 def _industry_regex(vocab: tuple[str, ...]) -> re.Pattern[str]:
     parts = sorted({v.strip() for v in vocab if v and v.strip()}, key=len, reverse=True)
     return re.compile(
-        r"^\s*(?:" + "|".join(re.escape(p) for p in parts) + r")(?=\s|$|[,;:|\-–—])[\s,:;|\-–—]*",
+        r"^\s*(?:" + "|".join(_AND_RE.sub(r"\\ (?:&|and)\\ ", re.escape(p)) for p in parts)
+        + r")(?=\s|$|[,;:|\-–—])[\s,:;|\-–—]*",
         re.IGNORECASE,
     )
 
@@ -203,6 +217,11 @@ _DATE_ZERO_RE = re.compile(r"\b0(\d)/")
 # ("Higginbotham Insurance Agency Inc." -> "Agency Inc.")
 _GENERIC_FIRST_WORDS = frozenset(
     ["agency", "holdings", "holding", "buyer", "purchaser", "parent", "intermediate", "borrower", "acquisition", "acquisitions", "bidco", "midco", "topco", "holdco", "opco", "group", "partners", "company", "inc", "llc", "corp", "co", "ltd", "lp"]
+)
+_NAME_HEAD_WORD_RE = re.compile(
+    r"^(technology|healthcare|software|international|domestic|canada|europe|australia|netherlands|germany|"
+    r"france|luxembourg|ireland|jersey|industry|total|company|investment|portfolio)\s+[A-Za-z]",
+    re.IGNORECASE,
 )
 _CURRENCY_RE = re.compile(r"^(USD|EUR|GBP|CAD|AUD|CHF|DKK|SEK|NOK|JPY|NZD|SGD|HKD|PLN|CZK)$")
 _PCT_RE = re.compile(r"\(?-?\s*\d+(\.\d+)?\s?%\)?")
@@ -274,7 +293,26 @@ def normalize_issuer(name: str) -> str:
     return s
 
 
+# GICS industry names that contain an instrument word (FS KKR writes "Issuer | Industry")
+_INDUSTRY_NOT_INSTRUMENT_RE = re.compile(r"\b(equity|mortgage) real estate investment trusts?\b", re.IGNORECASE)
+
+
+# "FBLC Senior Loan Fund", "PennantPark Senior Secured Loan Fund I", "Senior Direct Lending Program":
+# the loan words are part of a vehicle's name; what the row is comes from the words around it
+_VEHICLE_PHRASE_RE = re.compile(
+    r"\b((senior|secured|private|middle[- ]market|direct|corporate|unitranche|first[- ]lien)\s+)*"
+    r"(loans?|lending|credit|debt)\s+(funds?|programs?)\b",
+    re.IGNORECASE,
+)
+
+
+_STRONG_EQUITY_RE = re.compile(
+    r"\b(common|equity|membership|interests?|stock|units?|shares?|ordinary|co-?invest\w*)\b", re.IGNORECASE)
+
+
 def classify_instrument(text: str) -> tuple[str, bool]:
+    text = _INDUSTRY_NOT_INSTRUMENT_RE.sub(" ", text)
+    text = _VEHICLE_PHRASE_RE.sub(" fund ", text)
     for itype, is_debt, pats in _COMPILED_RULES:
         if any(p.search(text) for p in pats):
             return itype, is_debt
@@ -302,7 +340,8 @@ def strip_heads(text: str, industry_re: re.Pattern[str]) -> str:
 
 def _cut_at_suffix(text: str) -> str | None:
     """'Beverage SauceCo HoldCo, LLC First Lien Loan' -> 'Beverage SauceCo HoldCo, LLC'"""
-    m = STRONG_SUFFIX_RE.search(text)
+    # a name can start with what looks like a legal form ("AG Investco LP", "BV EMS Buyer, Inc.")
+    m = next((x for x in STRONG_SUFFIX_RE.finditer(text) if text[: x.start()].strip(" ,;|-")), None)
     if not m:
         return None
     end = m.end()
@@ -353,8 +392,30 @@ def _strip_trailing_instrument(tok: str) -> str:
     return tok
 
 
+# "Adapt Laser Acquisition, Inc. 1" / "Meralm Bidco AB 2": a short number after a legal form is
+# the filer's tranche counter, never part of the name. (A number after anything else may be
+# a name, "KKR 48" or "Ballyrock CLO 19"; holdings.py strips those only when the same name is
+# also reported bare or as number 1 next to another number.)
+_SEQ_AFTER_SUFFIX_RE = re.compile(
+    r"^(.*\b(?:llc|l\.l\.c\.|inc\.?|incorporated|corp\.?|corporation|ltd\.?|limited|l\.?p\.?|llp|plc|"
+    r"gmbh|s\.?a\.?|s\.?a\.?s\.?|b\.?v\.?|n\.?v\.?|a/s|ab|ag|oy|pty|s\.?r\.?l\.?|s\.?à\.?\s?r\.?l\.?|"
+    r"s\.?a\.?r\.?l\.?|sarl|ltda|ulc|pllc|kg|s\.?p\.?a\.?|aps|co\.|company)\.?)\s+\d{1,3}$",
+    re.IGNORECASE,
+)
+TRAILING_SEQ_RE = re.compile(r"^(.*\S)\s+(\d{1,3})$")
+
+
+def strip_sequence(issuer: str) -> str:
+    m = _SEQ_AFTER_SUFFIX_RE.match(issuer)
+    return m.group(1).strip() if m else issuer
+
+
 def extract_issuer(identifier: str, industry_re: re.Pattern[str] = _INDUSTRY_HEAD_RE) -> str:
     """Best-effort issuer/borrower name from the identifier string."""
+    return strip_sequence(_extract_issuer(identifier, industry_re))
+
+
+def _extract_issuer(identifier: str, industry_re: re.Pattern[str]) -> str:
     kv = dict(_KV_RE.findall(identifier))
     if "ISS" in kv:
         return _clean_token(kv["ISS"].replace("_", " "))
@@ -374,8 +435,18 @@ def extract_issuer(identifier: str, industry_re: re.Pattern[str] = _INDUSTRY_HEA
     # like Equity, Debt, Preferred, Fund).
     if "|" in head:
         cands: list[str] = []
-        for seg in head.split("|"):
-            seg = _clean_token(_CATEGORY_HEAD_RE.sub("", seg.strip(), count=1))
+        for raw in head.split("|"):
+            raw = _clean_token(raw)
+            seg = _clean_token(_CATEGORY_HEAD_RE.sub("", raw, count=1))
+            if seg != raw:
+                if not industry_re.sub("", raw, count=1).strip():
+                    # "Healthcare, Education and Childcare": the whole field is an industry
+                    # heading, not "Healthcare" followed by a name
+                    seg = raw
+                elif STRONG_SUFFIX_RE.search(raw) and _NAME_HEAD_WORD_RE.match(raw):
+                    # "International Fleet Financing No.2 B.V.", "Total Expert Inc.": with a legal
+                    # form in the same field the first word belongs to the name
+                    seg = raw
             if not seg or CATEGORY_TOKEN_RE.match(seg) or _VOCAB_ONLY_RE.match(seg):
                 continue
             if RATE_DATE_RE.search(seg) and not CORP_SUFFIX_RE.search(seg):
@@ -396,6 +467,19 @@ def extract_issuer(identifier: str, industry_re: re.Pattern[str] = _INDUSTRY_HEA
                 rest = seg[len(cut):].strip(" ,;-")
                 if rest and classify_instrument(rest)[0] != "unknown" and not STRONG_SUFFIX_RE.search(rest):
                     return cut
+            # several co-borrowers, then the instrument ("A, Inc., B, LLC, and C, LLC, First lien
+            # senior secured loan 2"): the name ends at the last legal form
+            last = None
+            for last in STRONG_SUFFIX_RE.finditer(seg):
+                pass
+            if last is not None and last.end() < len(seg) and len(seg[: last.end()].split()) >= 2:
+                rest = seg[last.end():].strip(" ,;-")
+                if rest and classify_instrument(rest)[0] != "unknown":
+                    return seg[: last.end()].strip(" ,;|-")
+            # no legal form: "Philippine Airlines 777, Term Loan"
+            m = re.match(r"^(.{3,}\S)\s*,\s*([^,]+)$", seg)
+            if m and classify_instrument(m.group(2))[0] != "unknown" and not CORP_SUFFIX_RE.search(m.group(2)):
+                return m.group(1)
             return seg
     # strip category labels first, then drop attribute clauses (Interest Rate ..., Maturity
     # Date ..., SOFR + ...) that follow the issuer name
@@ -435,6 +519,7 @@ def head_stripped_words(identifier: str, industry_re: re.Pattern[str] = _INDUSTR
     ("... United States Space Technology Rocket Lab USA, Inc. Type of ..." ->
     ['Space', 'Technology', 'Rocket', 'Lab', 'USA,', 'Inc.']); used to learn industry phrases."""
     head = re.split(r"\s+[A-Z]{2,4}=", identifier)[0]
+    head = re.sub(r"\(.*?\)", " ", head)  # ("AI") inside an industry name, as extract_issuer does
     head = _WS.sub(" ", _PCT_RE.sub(" ", head)).strip()
     stripped = strip_heads(head, industry_re)
     # only identifiers that start with category text ("Portfolio Company Debt Securities- United
@@ -447,18 +532,45 @@ def head_stripped_words(identifier: str, industry_re: re.Pattern[str] = _INDUSTR
     return stripped[: m.end()].split()
 
 
+def _name_form(text: str) -> str:
+    """Name as extract_issuer leaves it: no parentheticals, no comma before the legal form."""
+    return _WS.sub(" ", _SUFFIX_COMMA_RE.sub(" ", re.sub(r"\(.*?\)", " ", text))).strip()
+
+
+def issuer_tail(identifier: str, issuer: str) -> str:
+    """What follows the name inside the issuer's own pipe segment: "athenahealth Inc, Preferred
+    Stock | Health Care Equipment & Services" -> "Preferred Stock". Empty when the segment goes on
+    with another name ("... LLC and Rocket Co-Invest, SLP")."""
+    name = _name_form(issuer)
+    if not name or "|" not in identifier:
+        return ""
+    for seg in identifier.split("|"):
+        form = _name_form(seg)
+        if form.startswith(name) and len(form) > len(name) and not form[len(name)].isalnum():
+            tail = form[len(name):].strip(" ,;-.")
+            if (not tail or tail.isdigit() or re.match(r"(?i)(and\b|&|/)", tail)
+                    or (STRONG_SUFFIX_RE.search(tail) and not re.search(r"(?i)\binterests?\b", tail))):
+                return ""
+            return tail
+    return ""
+
+
 def instrument_text(identifier: str, issuer: str) -> str:
     """The part of the identifier that describes the instrument (everything except the issuer).
-    For pipe-delimited identifiers this is every segment other than the issuer segment; otherwise
-    the identifier with the issuer name removed."""
+    For pipe-delimited identifiers this is what follows the name in the issuer's segment, then every
+    other segment; otherwise the identifier with the issuer name removed."""
     if "|" in identifier:
         segs = [s.strip() for s in identifier.split("|")]
-        rest = [s for s in segs if s and s != issuer.strip() and _WS.sub(" ", s) != _WS.sub(" ", issuer)]
+        name = _name_form(issuer)
+        rest = [s for s in segs if s and s != issuer.strip() and _name_form(s) != name]
         # the issuer may have been cleaned (", LLC" glue, parentheticals); drop the first segment
         # whenever it contains the issuer's first word
         if len(rest) == len(segs) and issuer:
             first_word = issuer.split()[0].lower() if issuer.split() else ""
             rest = [s for i, s in enumerate(segs) if not (i == 0 and first_word and first_word in s.lower())]
+        tail = issuer_tail(identifier, issuer)
+        if tail and tail not in rest:
+            rest.insert(0, tail)
         return " | ".join(rest)
     body = _SUFFIX_COMMA_RE.sub(" ", identifier)
     if issuer:
@@ -509,7 +621,8 @@ MEMBER_RULES: list[tuple[str, bool, str]] = [
     ("second_lien", True, r"secondlien"),
     ("subordinated", True, r"subordinat|mezz|unsecured|junior"),
     ("first_lien", True, r"firstlien|seniorsecured|seniorloan|growthcapital|revolver|termloan|loan|debt|note"),
-    ("structured", True, r"clo|structured|jointventure|fund"),
+    ("structured", True, r"clo|structured"),
+    ("fund", False, r"jointventure|fund"),
 ]
 _COMPILED_MEMBER_RULES = [(t, d, re.compile(p, re.IGNORECASE)) for t, d, p in MEMBER_RULES]
 
@@ -615,16 +728,39 @@ def parse_identifier(identifier: str, extra_industries: tuple[str, ...] = ()) ->
     issuer = extract_issuer(ident, industry_re)
     body = instrument_text(ident, issuer)
     itype, is_debt = "unknown", False
+    type_body = body
     if "|" in ident:
-        for seg in instrument_text(ident, issuer).split("|"):
-            if seg.strip():
-                itype, is_debt = classify_instrument(seg)
-                if itype != "unknown":
-                    break
+        # "Class E" after a name is a share class or a note class: too weak to decide on its own
+        tail = issuer_tail(ident, issuer)
+        weak_tail = bool(tail) and classify_instrument(tail)[0] == "equity" and not _STRONG_EQUITY_RE.search(tail)
+        segs = [seg.strip() for seg in body.split("|") if seg.strip()]
+        if weak_tail:
+            segs = [seg for seg in segs if seg != tail]
+            type_body = " | ".join(segs)
+        for seg in segs:
+            seg_type, seg_is_debt = classify_instrument(seg)
+            # "Investment Funds", "Investment in Joint Ventures" are often category labels: a
+            # segment that names an instrument goes first
+            if seg_type not in ("unknown", "fund"):
+                itype, is_debt = seg_type, seg_is_debt
+                break
     if itype == "unknown":
-        itype, is_debt = classify_instrument(type_text + " " + body)
+        itype, is_debt = classify_instrument(type_text + " " + type_body)
     if itype == "unknown" and "|" not in ident:
         itype, is_debt = classify_instrument(ident)
+    elif itype == "fund" and "|" not in ident:
+        # "Investment Funds, Middle Market Credit Fund, LLC, Subordinated Loan and Member's
+        # Interest": the words after the name say more than the fund label around it
+        whole_type, whole_is_debt = classify_instrument(strip_heads(_PCT_RE.sub(" ", ident), industry_re))
+        if whole_type != "unknown":
+            itype, is_debt = whole_type, whole_is_debt
+    if itype == "unknown" and "|" in ident:
+        # a tranche or vehicle named for what it is ("Keystone Agency Investors Delayed Draw",
+        # "Credit Opportunities Partners JV, LLC" is an interest in the joint venture). A CLO's
+        # name alone does not make the row a structured note.
+        name_type, name_is_debt = classify_instrument(issuer)
+        if name_type != "structured":
+            itype, is_debt = name_type, name_is_debt
     return ParsedIdentifier(
         identifier=ident,
         issuer_name=issuer,

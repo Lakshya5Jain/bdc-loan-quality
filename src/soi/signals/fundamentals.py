@@ -39,7 +39,12 @@ STOCK_TAGS = {
 
 
 def build_fundamentals(con: duckdb.DuckDBPyConnection) -> str:
-    flow_cols = ",\n".join(f"max(v) FILTER (WHERE tag = '{t}') AS {c}" for t, c in FLOW_TAGS.items())
+    # NAV per share comes from the raw facts, so refresh it here: a rebuild after an ingest
+    # must not read the table left by the last `soi prices` run
+    from soi.ingest.prices import build_nav
+
+    build_nav(con)
+    flow_cols =",\n".join(f"max(v) FILTER (WHERE tag = '{t}') AS {c}" for t, c in FLOW_TAGS.items())
     stock_cols = ",\n".join(f"max(v) FILTER (WHERE tag = '{t}') AS {c}" for t, c in STOCK_TAGS.items())
     all_tags = ", ".join(f"'{t}'" for t in list(FLOW_TAGS) + list(STOCK_TAGS))
     con.execute(

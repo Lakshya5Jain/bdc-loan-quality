@@ -195,17 +195,20 @@ def ixfootnotes(
 
 @app.command("ixfacts")
 def ixfacts(
-    gaps: bool = typer.Option(True, help="Filings whose tagged detail covers 50-97% of the reported total"),
+    gaps: bool = typer.Option(True, help="Filings whose tagged detail covers 50% to --hi of the reported total"),
     ticker: list[str] | None = typer.Option(None, help="Only these tickers"),
     all_bdcs: bool = typer.Option(False, "--all", help="All BDCs, not only public ones"),
     force: bool = typer.Option(False, help="Re-parse filings already done"),
+    hi: float = typer.Option(0.97, help="Upper coverage bound of a gap (0.994 also takes filings 1-3% short)"),
+    since: str | None = typer.Option(None, help="Only period ends at or after this date (YYYY-MM-DD)"),
 ):
-    """Read holdings facts from the filing itself where the SEC bulk data misses rows (GSBD)."""
+    """Read holdings facts from the filing itself where the SEC bulk data misses rows or values
+    (GSBD, Gladstone Capital)."""
     from soi.db import db
     from soi.ingest.ixbrl import build_ix_facts, gap_filings
 
     with db() as con:
-        todo = gap_filings(con, public_only=not all_bdcs) if gaps else []
+        todo = gap_filings(con, hi=hi, public_only=not all_bdcs, since=since) if gaps else []
         if ticker:
             todo = [t for t in todo if t[2] in ticker]
         typer.echo(build_ix_facts(con, todo, log=typer.echo, force=force))

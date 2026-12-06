@@ -40,7 +40,7 @@ class Row:
     def klass(self) -> str:
         if self.instrument_type in ("first_lien", "second_lien", "subordinated", "structured", "debt_other"):
             return "debt"
-        if self.instrument_type in ("equity", "preferred", "warrant", "equity_other"):
+        if self.instrument_type in ("equity", "preferred", "warrant", "equity_other", "fund"):
             return "equity"
         return "unknown"
 

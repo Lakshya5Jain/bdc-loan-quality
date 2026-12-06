@@ -82,7 +82,21 @@ CASES = [
      "Bamboo US BidCo LLC", "first_lien", True),
     ("Senior loans 238.6% | Diversified consumer services 28.8% | P.J. Fitzpatrick LLC, Revolver",
      "P.J. Fitzpatrick LLC", "first_lien", True),
-    ("High Tech Industries | DKK | International Senior Loan Program Llc", "Senior Loan Program", "first_lien", True),
+    # a row that names only the vehicle is the interest in it, not a loan
+    ("High Tech Industries | DKK | International Senior Loan Program Llc", "International Senior Loan Program", "fund", False),
+    ("Credit Opportunities Partners JV, LLC | Credit Opportunities Partners JV, LLC", "Credit Opportunities Partners JV", "fund", False),
+    ("FBLC Senior Loan Fund, LLC | Investment in Joint Ventures", "FBLC Senior Loan Fund", "fund", False),
+    ("WHF STRS Ohio Senior Loan Fund LLC Subordinated Note", "WHF STRS Ohio Senior Loan Fund", "subordinated", True),
+    ("Investment | Affiliated Issuer | Investment Funds | Middle Market Credit Fund, LLC, Subordinated Loan and Member's Interest | Investment Funds",
+     "Middle Market Credit Fund", "subordinated", True),
+    # FS KKR 2026: "Issuer, Type | Industry"; the industry may contain an instrument word
+    ("athenahealth Inc, Preferred Stock | Health Care Equipment & Services", "athenahealth Inc", "preferred", False),
+    ("Prime ST LLC, Structured Mezzanine | Equity Real Estate Investment Trusts (REITs)", "Prime ST LLC", "subordinated", True),
+    ("Bond Aviation Holdings LLC, Term Loan | Transportation 3", "Bond Aviation Holdings LLC", "first_lien", True),
+    ("Solera LLC | Software & Services 1", "Solera LLC", "unknown", False),
+    # a co-borrower's name after the issuer is not the instrument
+    ("DOXA Insurance Holdings LLC and Rocket Co-Invest, SLP | First lien senior secured loan 1", "DOXA Insurance Holdings LLC", "first_lien", True),
+    ("Brightwood Capital Fund Investments, LP Interests (Brightwood Capital Fund IV, LP)", "Brightwood Capital Fund Investments", "equity", False),
     # separator dropped after "Investments" (Morgan Stanley Direct Lending, Q1 2026)
     ("Investmentsnon-controlled/non-affiliated Debt Investments Food Products AMCP Pet Holdings, Inc. (Brightpet) "
      "Investment First Lien Debt Reference Rate and Spread S + 7.00% (incl. 3.00% PIK) Interest rate 10.82% Maturity Date 1/04/2028",
@@ -135,3 +149,44 @@ def test_maturity_text():
 )
 def test_total(ident, expected):
     assert looks_like_total(ident) is expected
+
+
+def test_tranche_counter_is_not_part_of_the_name():
+    # the same loan before and after CION changed its wording (Q2 2026)
+    a = parse_identifier("Senior Secured First Lien Debt | Adapt Laser Acquisition, Inc. 1")
+    b = parse_identifier("Adapt Laser Acquisition, Inc. | Senior Secured First Lien Debt | 12/31/2029 Maturity 2")
+    assert a.issuer_norm == b.issuer_norm == "adapt laser"
+    # Blackstone added an affiliation field after the counter (Q4 2025)
+    assert parse_identifier("123Dentist, Inc. 2 | Non-Affiliated Issuer").issuer_norm == "123dentist"
+    assert parse_identifier("Meralm Bidco AB 3").issuer_name == "Meralm Bidco AB"
+    # without a legal form in front the number may be the name
+    assert parse_identifier("Ballyrock CLO 19").issuer_norm == "ballyrock clo 19"
+    assert parse_identifier("KKR 48").issuer_norm == "kkr 48"
+
+
+@pytest.mark.parametrize("ident,issuer", [
+    ("Investments in Non-Controlled, Non-Affiliated Portfolio Companies Preferred Equity/Partnership Interests - 3.1% "
+     "of Net Assets Issuer Name Cartessa Aesthetics, LLC Acquisition 06/14/2022 Industry Distributors", "Cartessa Aesthetics LLC"),
+    ("Investments in Non-Controlled, Non-Affiliated Portfolio Companies Common Equity/Warrants By Light Investco LP - "
+     "Common Equity Acquisition 5/15/2017 Industry High Tech Industries", "By Light Investco LP"),
+    ("Investments in Non-Controlled, Non-Affiliated Portfolio Companies Common Equity/Warrants AG Investco LP - "
+     "Common Equity Acquisition 5/15/2017", "AG Investco LP"),
+    ("Visual Edge Technology, Inc., VEIT, LLC, and VEIT Topco, LLC, First lien senior secured loan 2 | Affiliated Issuer",
+     "Visual Edge Technology Inc., VEIT LLC, and VEIT Topco LLC"),
+    ("Philippine Airlines 777, Term Loan | Senior Secured Loans - First Lien", "Philippine Airlines 777"),
+    ("First Lien Debt | High Tech | Polaris Newco LLC", "Polaris Newco LLC"),
+    ("First Lien Debt | Healthcare, Education and Childcare | Medvet Associates LLC", "Medvet Associates LLC"),
+    ("Investments At Fair Value | First Lien Loans | Aerospace And Defense | Triumph Group", "Triumph Group"),
+    ("NCNA Debt Inv. | FLSS | Application Software | Igloo Group Parent, Inc. Initial Term Loan | RR & S/F", "Igloo Group Parent Inc."),
+    ("International Fleet Financing No.2 B.V. | Term loan", "International Fleet Financing No.2 B.V."),
+    ("Healthcare Trust of America, Inc. | First lien", "Healthcare Trust of America Inc."),
+])
+def test_heading_text_is_not_the_borrower(ident, issuer):
+    assert parse_identifier(ident).issuer_name == issuer
+
+
+def test_shell_words_do_not_split_a_borrower():
+    # "JF Acquisition", "JF Intermediate" and "JF Holdings" are one borrower: the key is the stem,
+    # even when it is two letters (a lender's own rows for one borrower are matched on it)
+    assert normalize_issuer("JF Acquisition, LLC") == normalize_issuer("JF Intermediate LLC") == "jf"
+    assert normalize_issuer("Holdings LLC") == ""

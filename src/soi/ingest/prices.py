@@ -67,7 +67,14 @@ def fetch_prices(con: duckdb.DuckDBPyConnection, tickers: list[str] | None = Non
 
 def build_nav(con: duckdb.DuckDBPyConnection) -> None:
     """NAV per share and net assets per (cik, period_end) from undimensioned XBRL facts,
-    taking the value from the latest filing that reports that period."""
+    taking the value from the latest filing that reports that period.
+
+    Per-share values are put on today's share basis. After a split or reverse split (Gladstone
+    Capital 1-for-2 in 2024, MSC Income 1-for-2 in 2025) later filings restate older periods, but
+    a period that no later filing repeats keeps its old basis and the series jumps by the split
+    ratio. A split is recognised when later filings restate two or more periods' NAV per share
+    at the same whole multiple (or fraction) of what earlier filings said; values filed before
+    the first restated filing are scaled by it, share counts by its inverse."""
     con.execute(
         """
         CREATE OR REPLACE TABLE market.nav AS
@@ -80,9 +87,39 @@ def build_nav(con: duckdb.DuckDBPyConnection) -> None:
                             'LongTermDebt', 'DebtInstrumentCarryingAmount',
                             'CommonStockSharesOutstanding', 'SharesOutstanding')
         ),
-        latest AS (
-            SELECT cik, period_end, tag, arg_max(value, filed) AS value
+        restated AS (
+            SELECT a.cik, a.period_end, b.filed AS filed_new, b.value / a.value AS ratio
+            FROM facts a JOIN facts b ON a.cik = b.cik AND a.period_end = b.period_end AND b.filed > a.filed
+            WHERE a.tag = 'NetAssetValuePerShare' AND b.tag = 'NetAssetValuePerShare'
+              AND a.value > 0 AND b.value > 0 AND abs(b.value / a.value - 1) > 0.3
+        ),
+        ratios AS (
+            SELECT *, CASE WHEN ratio > 1 THEN round(ratio) ELSE 1.0 / round(1 / ratio) END AS factor
+            FROM restated
+        ),
+        -- 1000x restatements are unit corrections, not splits: keep to ratios a split can have
+        splits AS (
+            SELECT cik, factor, min(filed_new) AS restated_from
+            FROM ratios
+            WHERE abs(ratio / factor - 1) < 0.015 AND factor BETWEEN 1.0 / 20 AND 20
+            GROUP BY 1, 2 HAVING count(DISTINCT period_end) >= 2
+        ),
+        picked AS (
+            SELECT cik, period_end, tag, arg_max(value, filed) AS value, max(filed) AS filed
             FROM facts GROUP BY 1, 2, 3
+        ),
+        latest AS (
+            SELECT p.cik, p.period_end, p.tag,
+                   CASE WHEN p.tag = 'NetAssetValuePerShare' THEN p.value * coalesce(s.f, 1)
+                        WHEN p.tag IN ('CommonStockSharesOutstanding', 'SharesOutstanding')
+                             THEN p.value / coalesce(s.f, 1)
+                        ELSE p.value END AS value
+            FROM picked p
+            LEFT JOIN (
+                SELECT p2.cik, p2.period_end, p2.tag, exp(sum(ln(sp.factor))) AS f
+                FROM picked p2 JOIN splits sp ON sp.cik = p2.cik AND sp.restated_from > p2.filed
+                GROUP BY 1, 2, 3
+            ) s ON s.cik = p.cik AND s.period_end = p.period_end AND s.tag = p.tag
         )
         SELECT cik, period_end,
                coalesce(

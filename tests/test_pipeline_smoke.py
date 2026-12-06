@@ -391,3 +391,263 @@ def test_neighbor_tables(con):
     ).fetchone()
     assert t and t[0] >= 200 and 0 <= t[1] <= 1 and 0 <= t[2] <= 1 and t[3] <= t[5] <= t[4]
     assert con.execute("SELECT count(*) FROM signals.nbr_watchlist").fetchone()[0] > 0
+
+
+def test_nav_per_share_is_on_one_share_basis(con):
+    # Gladstone Capital (2024) and MSC Income (2025) did 1-for-2 reverse splits: a period that no
+    # later filing restated must not sit at half the level of its neighbours
+    rows = con.execute(
+        """
+        SELECT m.ticker, f.period_end, f.nav_per_share,
+               lag(f.nav_per_share) OVER (PARTITION BY f.cik ORDER BY f.period_end) AS prev
+        FROM signals.bdc_fundamentals f JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker IN ('GLAD', 'MSIF') AND f.nav_per_share IS NOT NULL
+        """
+    ).fetchall()
+    assert rows
+    bad = [(t, p, n, pv) for t, p, n, pv in rows if pv and abs(n / pv - 1) > 0.25]
+    assert not bad, bad
+
+
+def test_tranche_counters_do_not_break_loan_histories(con):
+    # CION reworded its identifiers in Q2 2026 ("Type | Issuer 1"); its loans must still link to Q1
+    new_share = con.execute(
+        """
+        SELECT q.new_debt_cost / nullif(q.debt_cost, 0)
+        FROM signals.bdc_quarter q JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'CION' AND q.period_end = DATE '2026-06-30'
+        """
+    ).fetchone()[0]
+    assert new_share < 0.35, new_share
+    # no borrower name ends in a legal form followed by a tranche counter
+    n = con.execute(
+        r"SELECT count(*) FROM core.holdings WHERE regexp_matches(issuer_name, '(?i)\b(inc|llc|corp|ltd)\.? \d{1,3}$')"
+    ).fetchone()[0]
+    assert n == 0, n
+
+
+def test_fund_and_jv_interests_are_not_loans(con):
+    # FS KKR's $2bn interest in Credit Opportunities Partners JV was counted as a loan marked at
+    # 0.86: eleven points of "debt below 90" in every quarter since 2023
+    rows = con.execute(
+        """
+        SELECT h.period_end, h.instrument_type, h.is_debt
+        FROM core.holdings h JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'FSK' AND h.period_end >= DATE '2023-03-31'
+          AND h.identifier ILIKE 'Credit Opportunities Partners JV%'
+        """
+    ).fetchall()
+    assert len(rows) >= 14, len(rows)
+    assert all(itype == "fund" and not is_debt for _, itype, is_debt in rows), rows
+    n = con.execute(
+        "SELECT count(*) FROM core.holdings WHERE instrument_type = 'fund' AND is_debt AND maturity IS NULL"
+    ).fetchone()[0]
+    assert n == 0, n
+
+
+def test_schedules_do_not_shrink_for_one_quarter(con):
+    # the group search fits the reported total; a schedule that loses a third of its rows for one
+    # quarter and gets them back is the search dropping real rows (Trinity, FS KKR, Sixth Street)
+    rows = con.execute(
+        """
+        WITH r AS (
+            SELECT m.ticker, r.period_end, r.n_holdings AS n,
+                   lag(r.n_holdings) OVER w AS prev, lead(r.n_holdings) OVER w AS next
+            FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+            WHERE m.ticker IN ('TRIN','FSK','OCSL','TSLX','MFIC','CION','SLRC','BCSF','CCAP','HTGC','ARCC','GBDC')
+              AND r.period_end >= DATE '2023-03-31'
+            WINDOW w AS (PARTITION BY r.cik ORDER BY r.period_end)
+        )
+        SELECT ticker, period_end, prev, n, next FROM r WHERE n < 0.7 * prev AND n < 0.7 * next
+        """
+    ).fetchall()
+    assert not rows, rows
+
+
+def test_fs_kkr_detail_matches_the_gross_total(con):
+    # loans are listed at full commitment and the unfunded part is netted per category: the detail
+    # reconciles to the reported total plus the unfunded members, with no rows dropped to fit
+    rows = con.execute(
+        """
+        SELECT r.period_end, r.coverage FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'FSK' AND r.period_end >= DATE '2023-03-31'
+        """
+    ).fetchall()
+    assert rows
+    bad = [(p, c) for p, c in rows if c is None or not 0.99 <= c <= 1.01]
+    assert not bad, bad
+
+
+def test_split_facts_are_merged(con):
+    # FS KKR, Q1 2026: fair value tagged on "AVE Holdings I Corp | ..." and cost and par on
+    # "AVE Holdings I Corp (fka Amerivet Partners Management Inc) | ..."
+    rows = con.execute(
+        """
+        SELECT h.identifier, h.cost, h.fair_value
+        FROM core.holdings h JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'FSK' AND h.period_end = DATE '2026-03-31' AND h.identifier ILIKE 'AVE Holdings%'
+        """
+    ).fetchall()
+    assert rows
+    assert all(cost is not None and fv is not None for _, cost, fv in rows), rows
+
+
+def test_cost_is_read_from_filer_made_tags(con):
+    # Saratoga tagged cost as "Cost" for six quarters and MidCap as "InvestmentOwnedAtCostCredit"
+    # in its 10-K for March 2023: without them the quarter has fair values and not one mark
+    rows = con.execute(
+        """
+        SELECT m.ticker, q.period_end, q.n_debt, q.n_debt_marked
+        FROM signals.bdc_quarter q JOIN ref.bdc_master m USING (cik)
+        WHERE (m.ticker = 'SAR' AND q.period_end BETWEEN DATE '2023-05-31' AND DATE '2024-08-31')
+           OR (m.ticker = 'MFIC' AND q.period_end = DATE '2023-03-31')
+        """
+    ).fetchall()
+    assert len(rows) >= 7, rows
+    bad = [r for r in rows if r[3] < 0.9 * r[2]]
+    assert not bad, bad
+
+
+def test_average_debt_mark_is_plausible(con):
+    # a mark needs cost and fair value on the same loans: Portman Ridge showed 0.51 for a quarter
+    # and PennantPark 1.24 when loans with only one of the two were counted on one side
+    rows = con.execute(
+        """
+        SELECT m.ticker, q.period_end, q.debt_mark
+        FROM signals.bdc_quarter q JOIN ref.bdc_master m USING (cik)
+        WHERE m.is_public AND q.data_ok AND q.n_debt_marked >= 30 AND q.period_end >= DATE '2022-06-30'
+          AND q.total_fv > 50e6   -- Firsthand Technology Value Fund's notes really are worth nothing
+        """
+    ).fetchall()
+    assert rows
+    bad = [r for r in rows if not 0.55 <= r[2] <= 1.06]
+    assert not bad, bad
+
+
+def test_written_off_loans_count_as_zero(con):
+    # Fidus's Virtex second lien: cost $10.9m, a dash for fair value, and a schedule that adds up
+    # to the reported total without it
+    rows = con.execute(
+        """
+        SELECT h.period_end, h.fair_value, h.mark
+        FROM core.holdings h JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'FDUS' AND h.period_end >= DATE '2026-03-31' AND h.identifier ILIKE '%Virtex Enterprises%'
+          AND h.is_debt AND h.cost > 5e6
+        """
+    ).fetchall()
+    assert rows
+    assert all(fv == 0 and mark == 0 for _, fv, mark in rows), rows
+
+
+def test_cash_lines_outside_total_investments_are_not_holdings(con):
+    # Morgan Stanley Direct Lending and Blackstone Secured Lending end the schedule with cash
+    # equivalents that total investments exclude: 1.3-1.9% over, exact once that one line goes
+    rows = con.execute(
+        """
+        SELECT m.ticker, r.period_end, r.coverage
+        FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+        WHERE (m.ticker = 'MSDL' AND r.period_end IN (DATE '2024-12-31', DATE '2025-03-31'))
+           OR (m.ticker = 'BXSL' AND r.period_end = DATE '2023-06-30')
+        """
+    ).fetchall()
+    assert len(rows) == 3, rows
+    bad = [r for r in rows if not 0.999 <= r[2] <= 1.001]
+    assert not bad, bad
+
+
+def test_issuer_totals_beside_typed_tranches_are_not_counted_twice(con):
+    # MidCap's 10-KT tags each issuer's tranches on the type axis and the issuer's total on the
+    # identifier alone: March 2022 was 205% of the reported total
+    cov, n = con.execute(
+        """
+        SELECT r.coverage, r.n_holdings FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'MFIC' AND r.period_end = DATE '2022-03-31'
+        """
+    ).fetchone()
+    assert 0.98 <= cov <= 1.02 and n >= 250, (cov, n)
+
+
+def test_roll_forward_tables_are_not_periods(con):
+    # Main Street's 10-Q for June 2023 carries June 2022 fair values of its control and affiliate
+    # investments only (no cost): half a portfolio that was shown as a quarter
+    n = con.execute(
+        """
+        SELECT count(*) FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'MAIN' AND r.period_end = DATE '2022-06-30'
+        """
+    ).fetchone()[0]
+    assert n == 0
+
+
+def test_affiliate_table_lines_under_an_old_name_are_not_holdings(con):
+    # Main Street: "Johnson Downie Opco" ($21.5m, no cost) repeats CenterPeak Holdings' loan
+    rows = con.execute(
+        """
+        SELECT r.period_end, r.coverage FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'MAIN' AND r.period_end BETWEEN DATE '2024-09-30' AND DATE '2025-12-31'
+        """
+    ).fetchall()
+    assert len(rows) == 6, rows
+    bad = [r for r in rows if not 0.998 <= r[1] <= 1.002]
+    assert not bad, bad
+    n = con.execute(
+        """
+        SELECT count(*) FROM core.holdings h JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'MAIN' AND h.period_end >= DATE '2024-09-30' AND h.identifier ILIKE 'Johnson Downie%'
+          AND h.cost IS NULL
+        """
+    ).fetchone()[0]
+    assert n == 0
+
+
+def test_loans_to_companies_called_total_are_kept(con):
+    # "Total Vision LLC" (Goldman Sachs BDC), "Total Safety U.S. Inc." (Barings): loans, not totals
+    rows = con.execute(
+        """
+        SELECT m.ticker, h.period_end, count(*)
+        FROM core.holdings h JOIN ref.bdc_master m USING (cik)
+        WHERE (m.ticker = 'GSBD' AND h.period_end IN (DATE '2024-09-30', DATE '2024-12-31', DATE '2025-03-31')
+               AND h.identifier ILIKE '%Total Vision LLC%' AND h.is_debt)
+           OR (m.ticker = 'BBDC' AND h.period_end = DATE '2023-12-31' AND h.identifier ILIKE 'Total Safety%')
+        GROUP BY 1, 2
+        """
+    ).fetchall()
+    assert len(rows) == 4, rows
+
+
+def test_joint_venture_loans_outside_their_schedule_are_not_holdings(con):
+    # WhiteHorse, Q2 2026: three of its joint venture's loans (Smalto, Meta Buyer, Cennox) carry
+    # neither par nor the venture's tags; the schedule was 2% over the reported total
+    cov = con.execute(
+        """
+        SELECT r.coverage FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'WHF' AND r.period_end = DATE '2026-06-30'
+        """
+    ).fetchone()[0]
+    assert 0.998 <= cov <= 1.002, cov
+    n = con.execute(
+        """
+        SELECT count(*) FROM core.holdings h JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'WHF' AND h.period_end = DATE '2026-06-30'
+          AND (h.identifier ILIKE 'Smalto%' OR h.identifier ILIKE 'Cennox%')
+        """
+    ).fetchone()[0]
+    assert n == 0
+
+
+def test_thousandfold_unit_errors_on_small_rows_are_scaled(con):
+    # Runway Growth, June 2025: a $48k warrant tagged as $48m, warrant cost of $1.75bn
+    cov, = con.execute(
+        """
+        SELECT r.coverage FROM core.reconciliation r JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'RWAY' AND r.period_end = DATE '2025-06-30'
+        """
+    ).fetchone()
+    assert 0.99 <= cov <= 1.01, cov
+    worst = con.execute(
+        """
+        SELECT max(h.cost) FROM core.holdings h JOIN ref.bdc_master m USING (cik)
+        WHERE m.ticker = 'RWAY' AND h.period_end = DATE '2025-06-30' AND NOT h.is_debt
+        """
+    ).fetchone()[0]
+    assert worst < 100e6, worst

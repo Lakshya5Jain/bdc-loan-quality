@@ -90,6 +90,10 @@ def build_bdc_quarter(con: duckdb.DuckDBPyConnection) -> None:
                    sum(cost) AS total_cost,
                    sum(fair_value) FILTER (WHERE is_debt) AS debt_fv,
                    sum(cost) FILTER (WHERE is_debt) AS debt_cost,
+                   -- a mark needs both numbers: loans without a cost or without a fair value fact
+                   -- are left out of both sides of the mark-based ratios
+                   sum(fair_value) FILTER (WHERE is_debt AND mark IS NOT NULL) AS debt_fv_marked,
+                   sum(cost) FILTER (WHERE is_debt AND mark IS NOT NULL) AS debt_cost_marked,
                    coalesce(sum(cost) FILTER (WHERE is_debt AND mark < 0.95), 0) AS debt_cost_below_95,
                    coalesce(sum(cost) FILTER (WHERE is_debt AND mark < 0.90), 0) AS debt_cost_below_90,
                    coalesce(sum(cost) FILTER (WHERE is_debt AND mark < 0.80), 0) AS debt_cost_below_80,
@@ -132,9 +136,9 @@ def build_bdc_quarter(con: duckdb.DuckDBPyConnection) -> None:
         ),
         m AS (
             SELECT b.*, e.exit_loss_cost, e.exit_cost,
-                   debt_cost_below_95 / nullif(debt_cost, 0) AS pct_debt_below_95,
-                   debt_cost_below_90 / nullif(debt_cost, 0) AS pct_debt_below_90,
-                   debt_cost_below_80 / nullif(debt_cost, 0) AS pct_debt_below_80,
+                   debt_cost_below_95 / nullif(debt_cost_marked, 0) AS pct_debt_below_95,
+                   debt_cost_below_90 / nullif(debt_cost_marked, 0) AS pct_debt_below_90,
+                   debt_cost_below_80 / nullif(debt_cost_marked, 0) AS pct_debt_below_80,
                    nonaccrual_cost / nullif(debt_cost, 0) AS nonaccrual_pct_cost,
                    nonaccrual_fv / nullif(debt_fv, 0) AS nonaccrual_pct_fv,
                    pik_cost / nullif(debt_cost, 0) AS pik_share,
@@ -146,7 +150,7 @@ def build_bdc_quarter(con: duckdb.DuckDBPyConnection) -> None:
                    markdown_cost / nullif(debt_cost, 0) AS markdown_share,
                    markup_cost / nullif(debt_cost, 0) AS markup_share,
                    coalesce(e.exit_loss_cost, 0) / nullif(debt_cost, 0) AS exit_loss_rate,
-                   debt_fv / nullif(debt_cost, 0) AS debt_mark
+                   debt_fv_marked / nullif(debt_cost_marked, 0) AS debt_mark
             FROM base b LEFT JOIN exits e USING (cik, period_end)
         ),
         d AS (

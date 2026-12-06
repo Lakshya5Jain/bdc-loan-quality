@@ -6,6 +6,7 @@ ix:relationship elements. Parsing the filing recovers the full mapping identifie
 """
 from __future__ import annotations
 
+import datetime as dt
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -204,12 +205,15 @@ CREATE TABLE IF NOT EXISTS raw.ix_fact_filings (
 """
 
 
-def gap_filings(con, lo: float = 0.5, hi: float = 0.97, public_only: bool = True) -> list[tuple]:
+def gap_filings(con, lo: float = 0.5, hi: float = 0.97, public_only: bool = True,
+                since: str | None = None) -> list[tuple]:
     """Chosen filings whose tagged detail covers lo..hi of the reported total: candidates for
-    reading the facts from the filing itself."""
+    reading the facts from the filing itself. `since` (YYYY-MM-DD) limits them by period end."""
     where = ["f.inlineurl IS NOT NULL", f"r.coverage BETWEEN {lo} AND {hi}", "r.override_note IS NULL"]
     if public_only:
         where.append("m.is_public")
+    if since:
+        where.append(f"r.period_end >= DATE '{dt.date.fromisoformat(since).isoformat()}'")
     return con.execute(
         f"""
         SELECT f.adsh, f.inlineurl, m.ticker, f.period

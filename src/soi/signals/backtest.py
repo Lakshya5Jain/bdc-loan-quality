@@ -43,6 +43,10 @@ ROUND_TRIP_COST = 0.004  # 40 bp round trip on each leg, applied to the quintile
 MIN_DOLLAR_VOLUME = 100_000
 MAX_ENTRY_LAG_DAYS = 7    # first close after the filing must be within a week of it
 MIN_PRICE_DAYS = 60       # trading days of price history needed before a name can be ranked or traded
+# public filers that are not lenders: their "debt" rows are venture stakes carried at cost, so every
+# loan-quality input reads as perfect (Robinhood Ventures Fund II: 79 notes of $250k in startups)
+NON_LENDER_TICKERS = ("RVII",)
+_NON_LENDER_SQL = ", ".join(f"'{t}'" for t in NON_LENDER_TICKERS)
 # the calendar quarter a fiscal period end falls in, as its last day (May 31 -> June 30)
 QTR_SQL = "last_day(date_trunc('quarter', {col}) + INTERVAL 2 MONTH)"
 
@@ -127,7 +131,7 @@ def _build_universe(con: duckdb.DuckDBPyConnection) -> None:
                    (SELECT adj_close FROM px WHERE px.ticker = m.ticker AND px.date <= d.rebal_date - INTERVAL 91 DAY
                        AND px.date > d.rebal_date - INTERVAL 105 DAY ORDER BY px.date DESC LIMIT 1) AS adj_3m_ago
             FROM dates d CROSS JOIN ref.bdc_master m
-            WHERE m.is_public AND m.ticker IS NOT NULL
+            WHERE m.is_public AND m.ticker IS NOT NULL AND m.ticker NOT IN ({_NON_LENDER_SQL})
         ),
         avail AS (
             SELECT cik, period AS period_end, min(filed) AS first_filed FROM core.filings
@@ -406,7 +410,8 @@ def run_event_backtest(con: duckdb.DuckDBPyConnection, log=print) -> str:
             FROM core.period_source ps JOIN ref.bdc_master m USING (cik)
             LEFT JOIN avail av ON av.cik = ps.cik AND av.period_end = ps.period_end
             JOIN signals.bdc_quarter b ON b.cik = ps.cik AND b.period_end = ps.period_end
-            WHERE m.is_public AND m.ticker IS NOT NULL AND b.data_ok AND b.n_debt >= 10
+            WHERE m.is_public AND m.ticker IS NOT NULL AND m.ticker NOT IN ({_NON_LENDER_SQL})
+              AND b.data_ok AND b.n_debt >= 10
               AND ps.period_end >= DATE '2022-09-30'
         ),
         px AS (SELECT ticker, date, close, adj_close FROM market.prices),
@@ -608,7 +613,8 @@ def build_default_strategy(con: duckdb.DuckDBPyConnection) -> str:
             JOIN core.period_source ps ON ps.cik = b.cik AND ps.period_end = b.period_end
             LEFT JOIN avail av ON av.cik = b.cik AND av.period_end = b.period_end
             LEFT JOIN signals.bdc_fundamentals f ON f.cik = b.cik AND f.period_end = b.period_end
-            WHERE m.is_public AND m.ticker IS NOT NULL AND b.data_ok AND b.n_debt >= 10
+            WHERE m.is_public AND m.ticker IS NOT NULL AND m.ticker NOT IN ({_NON_LENDER_SQL})
+              AND b.data_ok AND b.n_debt >= 10
         ),
         px AS (
             SELECT ticker, arg_max(close, date) AS close_entry, max(date) AS entry_date,

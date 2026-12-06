@@ -1,6 +1,7 @@
 """Build core.filings and core.holdings: one row per (BDC, period end, holding)."""
 from __future__ import annotations
 
+import itertools
 import re
 
 import duckdb
@@ -9,12 +10,33 @@ import polars as pl
 from soi.db import table_exists
 from soi.transform.parse_identifier import (
     CORP_SUFFIX_RE,
+    TRAILING_SEQ_RE,
     candidate_parents,
     classify_member,
     head_stripped_words,
     normalize_issuer,
     parse_identifier,
 )
+
+
+def _strip_shared_sequence(rows: list[dict]) -> None:
+    """Drop the tranche counter filers append to a borrower name ("Gannett Fleming 1",
+    "Gannett Fleming 2"). Without a legal form in front of it a trailing number could be part of
+    the name ("KKR 48", "Ballyrock CLO 19"), so it is dropped only when the same name is also
+    reported bare, or as number 1 next to another number."""
+    names = {r["issuer_name"] for r in rows}
+    members: dict[str, set[int]] = {}
+    for n in names:
+        m = TRAILING_SEQ_RE.match(n)
+        if m:
+            members.setdefault(m.group(1), set()).add(int(m.group(2)))
+    counted = {b for b, ks in members.items() if b in names or (1 in ks and len(ks) > 1)}
+    for r in rows:
+        m = TRAILING_SEQ_RE.match(r["issuer_name"])
+        if m and m.group(1) in counted:
+            r["issuer_name"] = m.group(1)
+            r["issuer_norm"] = normalize_issuer(m.group(1))
+
 
 IDENT_RE = r"InvestmentIdentifierAxis\([^)]*\)=(.*?)\(\)(?:;|$)"
 NUM_TAGS = {
@@ -42,7 +64,17 @@ NUM_TAGS = {
     "InvestmentPaidInKindRate": "pik_alt2",
     "PreferredEquityInvestmentInterestRatePaidInKind": "pik_alt3",
     "InvestmentOwnedBalanceUnits": "units_alt",
+    # stands for every filer-made cost tag (see CUSTOM_COST_RE)
+    "CustomCost": "cost_alt3",
 }
+# Cost under a tag of the filer's own making: "Cost" (Saratoga 2023-24), "nvestmentOwnedCost" and
+# "InvestmentAtAmortizedCost" (PhenixFIN), "InvestmentOwnedAtCostCredit" (MidCap Financial's 10-K
+# for March 2023), "AmortizedCost", "AmortizedCostinDollars". Without it every loan of the quarter
+# has a fair value and no mark. Used only where no standard cost tag is on the holding.
+CUSTOM_COST_RE = (
+    r"(?i)^(i?n?vestments?(owned)?(at)?(amortized)?cost(credit|indollars|includingcapitalizeddiscount[a-z]*)?"
+    r"|amortizedcost(indollars)?|cost|investmentcompanyamortizedunamortizedcost)$"
+)
 TXT_TAGS = {
     "InvestmentMaturityDate": "maturity_raw",
     "InvestmentsMaturityMonthAndYear": "maturity_my_raw",
@@ -63,7 +95,7 @@ TXT_TAGS = {
 # share one description) are summed over distinct values; rates and percentages are not.
 AMOUNT_COLS = {
     "fair_value", "cost", "principal", "shares", "unfunded_commitment",
-    "cost_alt", "cost_alt2", "fair_value_alt", "fair_value_alt2", "units_alt",
+    "cost_alt", "cost_alt2", "cost_alt3", "fair_value_alt", "fair_value_alt2", "units_alt",
 }
 FV_TAGS = ("InvestmentOwnedAtFairValue", "InvestmentOwnedAtFairValueNetOfCapitalizedDiscount",
            "InvestmentsFairValueDisclosure")
@@ -72,6 +104,12 @@ COST_TAGS = ("InvestmentOwnedAtCost", "InvestmentOwnedAtCostNetOfCapitalizedDisc
 # facts tagged in a foreign currency duplicate the USD facts of the same holding (TSLX tags the
 # local-currency par of European loans as a second fair value)
 USD_ONLY = "NOT (regexp_matches(uom, '^[A-Z]{3}$') AND uom <> 'USD')"
+# issuers with typed tranches beside an untyped total before a filing-period is read per tranche
+SPLIT_MODE_MIN_ISSUERS = 20
+_KNOWN_TAGS_SQL = ", ".join(f"'{t}'" for t in NUM_TAGS)
+# WHERE clause and tag expression that let the filer-made cost tags in as 'CustomCost'
+NUM_TAG_FILTER = f"(tag IN ({_KNOWN_TAGS_SQL}) OR (uom = 'USD' AND regexp_matches(tag, '{CUSTOM_COST_RE}')))"
+NUM_TAG_EXPR = f"CASE WHEN tag IN ({_KNOWN_TAGS_SQL}) THEN tag ELSE 'CustomCost' END"
 # Some filers (Horizon, Kayne Anderson BDC, Oxford Square, PhenixFIN, Palmer Square, Saratoga,
 # SuRo, TriplePoint until 2025) tag each holding as a combination of explicit axis members
 # (issuer member x instrument member x industry member) instead of the typed identifier axis.
@@ -84,6 +122,13 @@ MEMBER_SKIP_AXES = (
 # a filing-period uses member-axis rows when it has fewer identifier-axis rows than this
 MEMBER_MODE_MAX_IDENT = 10
 MEMBER_MIN_LEAVES = 5
+# a JV member on this many member rows is the JV's own portfolio (see member_ident)
+JV_BREAKDOWN_MIN_ROWS = 8
+# rows needed, all implying one and the same other net-asset base, before they count as another
+# entity's schedule (see _other_base_rows)
+OTHER_BASE_MIN_ROWS = 8
+# switch for offline replays of the group search (see _choose_cluster_drops)
+PREFER_REGULAR = True
 # Axes whose members are categories, never issuers (industry x type x affiliation breakdowns sum
 # to the reported total, so they must be kept out before the reconciliation search).
 MEMBER_CATEGORY_AXES = (
@@ -140,6 +185,16 @@ def _member_expr(axis: str) -> str:
     return f"nullif(regexp_extract(segments, '{axis}\\([^)]*\\)=([A-Za-z0-9_]+)\\(', 1), '')"
 
 
+# axes that name or place an issuer but say nothing about the instrument: a member row built
+# only from these is an issuer-level line (axis names as in axis_set, "Axis" removed)
+ISSUER_LEVEL_AXES = frozenset({
+    "InvestmentIssuerAffiliation", "InvestmentIssuerName", "ScheduleOfEquityMethodInvestmentEquityMethodInvesteeName",
+    "InvestmentCompanyNonconsolidatedSubsidiary", "EquityMethodInvestmentNonconsolidatedInvestee",
+    "EquitySecuritiesByIndustry", "IndustrySector", "EntitySectorIndustryClassificationsSector",
+    "StatementGeographical", "LegalEntity", "ConsolidatedEntities", "Ownership",
+    "RelatedPartyTransactionsByRelatedParty", "RelatedPartyTransaction",
+})
+
 JV_AXES = (
     "InvestmentCompanyNonconsolidatedSubsidiaryAxis",
     "ScheduleOfEquityMethodInvestmentEquityMethodInvesteeNameAxis",
@@ -157,19 +212,173 @@ SIG_EXPR = (
 )
 
 
-def _choose_cluster_drops(clusters: pl.DataFrame) -> pl.DataFrame:
-    """For filings whose detail overshoots the reported total by >5%, pick the subset of
+def _is_subset_sum(target: float, values: list[float], tol: float) -> bool:
+    """True when two or more of the values, but not all of them, add up to the target."""
+    n = len(values)
+    for mask in range(3, (1 << n) - 1):
+        if mask & (mask - 1) == 0:
+            continue
+        if abs(sum(values[i] for i in range(n) if mask >> i & 1) - target) <= tol:
+            return True
+    return False
+
+
+def _is_repeat_of_schedule(fv: float, cost: float | None, fvs: list[float], costs: list[float],
+                           member_fvs: list[float], issuer_level: bool) -> bool:
+    """Whether a built member row (fair value `fv`) repeats rows the schedule already lists for
+    the same issuer (`fvs`, `costs`: the issuer's identifier-axis rows; `member_fvs`: its other
+    built rows).
+
+    - it equals one schedule row, or the sum of all of them, within 0.2% (note tables round to
+      $0.1m);
+    - it equals the sum of two or more of them to the dollar (few rows only: with many rows some
+      subset lands on any number);
+    - its cost equals the sum of their costs (a schedule row can lack its fair value in the bulk
+      data);
+    - it is an issuer-level line (no instrument axis) and the schedule rows account for at least
+      half of it and not more than it: the line is the issuer's total, part of whose detail is
+      missing;
+    - it equals the sum of the issuer's other built rows (a total among the member rows)."""
+    loose = max(1000.0, 0.002 * abs(fv))
+    tight = max(1000.0, 0.0005 * abs(fv))
+    if any(abs(x - fv) <= loose for x in fvs):
+        return True
+    if len(fvs) >= 2 and abs(sum(fvs) - fv) <= loose:
+        return True
+    if 3 <= len(fvs) <= 8 and _is_subset_sum(fv, fvs, tight):
+        return True
+    if cost and cost > 0 and len(costs) >= 2 and abs(sum(costs) - cost) <= max(1000.0, 0.0005 * cost):
+        return True
+    if issuer_level and fvs and 0.5 * fv <= sum(fvs) <= 1.02 * fv:
+        return True
+    return len(member_fvs) >= 2 and abs(sum(member_fvs) - fv) <= loose
+
+
+def _other_base_rows(rows: list[tuple[str, float, float]], nav: float | None) -> tuple[list[str], list[str]]:
+    """Identifiers of rows that are measured against another entity's net assets, and of rows
+    that are provably measured against the BDC's own.
+
+    Every schedule row states its fair value as a percentage of net assets, so fair value /
+    percentage is the net-asset base the row was written against. A joint venture's or loan
+    fund's own portfolio, printed in the notes in the same layout as the BDC's schedule and
+    tagged on the same axis (Morgan Stanley Direct Lending's Capstone Lending, Blackstone
+    Private Credit's Emerald and Verdelite JVs, Franklin BSP's loan fund), implies the JV's
+    net assets instead of the BDC's: a different base, shared by all of its rows.
+
+    `rows` are (identifier, fair value, percentage) of one filing-period, `nav` the BDC's net
+    assets when tagged. A group of at least OTHER_BASE_MIN_ROWS rows whose implied base agrees
+    within 20% and lies between 0.2% and 60% of the BDC's own base is such a schedule. Percentages are
+    rounded, so only rows worth at least five units of the smallest percentage in the filing
+    decide; smaller rows follow when their rounded base still sits with the group."""
+    rows = [(k, fv, pct) for k, fv, pct in rows if fv and fv > 0 and pct and pct > 0]
+    if len(rows) < 20:
+        return [], []
+    res = min(pct for _, _, pct in rows)
+    precise = [(k, fv / pct) for k, fv, pct in rows if pct >= 5 * res]
+    if len(precise) < 20:
+        return [], []
+    # the BDC's own base: net assets (percentages written as fractions or as percent), else the
+    # median implied base; it must be the base of a good part of the rows
+    bases = sorted(b for _, b in precise)
+    own = None
+    for cand in ([nav, nav / 100] if nav and nav > 0 else []) + [bases[len(bases) // 2]]:
+        near = sum(1 for b in bases if 0.8 * cand <= b <= 1.25 * cand)
+        if near >= max(10, 0.3 * len(bases)):
+            own = cand
+            break
+    if own is None:
+        return [], []
+    # ... unless the same amounts appear twice: a schedule tagged a second time in another
+    # layout is on the BDC's base in both copies (Star Mountain), and one copy has to go
+    seen: dict[tuple[float, float], int] = {}
+    for _, fv, pct in rows:
+        seen[(fv, pct)] = seen.get((fv, pct), 0) + 1
+    twins = {k for k, fv, pct in rows if seen[(fv, pct)] > 1}
+    own_rows = [k for k, b in precise if 0.8 * own <= b <= 1.25 * own and k not in twins]
+    # below 0.2% of the BDC's net assets it is a scale slip in a heading row (Runway, TCW Star:
+    # subtotals tagged in thousands), not an entity
+    off = [(b / own, k) for k, b in precise if 0.002 <= b / own < 0.6]
+    out: list[str] = []
+    centres: list[float] = []
+    while len(off) >= OTHER_BASE_MIN_ROWS:
+        centre = max(off, key=lambda c: sum(1 for r, _ in off if 0.8 * c[0] <= r <= 1.25 * c[0]))[0]
+        members = [x for x in off if 0.8 * centre <= x[0] <= 1.25 * centre]
+        if len(members) < OTHER_BASE_MIN_ROWS:
+            break
+        centres.append(centre)
+        out.extend(k for _, k in members)
+        off = [x for x in off if not (0.8 * centre <= x[0] <= 1.25 * centre)]
+    if centres:
+        lo, hi = 0.4 * min(centres), min(0.45, 1.6 * max(centres))
+        out.extend(k for k, fv, pct in rows if pct < 5 * res and lo <= fv / pct / own <= hi)
+    return out, own_rows
+
+
+# Groups that are a coarser or looser reading of the schedule than the filer's regular rows:
+# rows built from axis members, cash and money-market lines, and lines without cost in a filing
+# whose rows carry cost (affiliate-table lines, typo'd headings, marks on unfunded commitments).
+COARSE_SIGS = frozenset({"cash_equiv", "no_cost"})
+# Groups of regular-looking instrument rows that only differ from the majority in layout. They
+# are a note schedule (a JV's portfolio) for some filers and a plain part of the schedule for
+# others (an industry, the warrants, the rows of one page).
+REGULAR_SIGS = frozenset({"no_footnote", "no_principal_or_shares", "unpiped", "no_cost_inst"})
+REGULAR_PREFIXES = ("words:", "shape:", "section:", "custom:")
+
+
+def _is_coarse(sig: str) -> bool:
+    return sig.startswith("member_fill:") or sig in COARSE_SIGS
+
+
+def _is_regular(sig: str) -> bool:
+    return sig in REGULAR_SIGS or sig.startswith(REGULAR_PREFIXES)
+
+
+def _is_protected(sig: str) -> bool:
+    """Regular rows the search keeps whenever the rest reconciles. Rows written in another table
+    layout altogether (no pipes in a piped filing, another section label) are the exception: that
+    is how a note's schedule looks (CION, 2026: its joint venture's 14 rows, unpiped)."""
+    return _is_regular(sig) and sig != "unpiped" and not sig.startswith("section:")
+
+
+def _fill_rows(mask: int, ns: list[int], fill: list[bool]) -> int:
+    """Rows built from axis members among the groups a candidate keeps."""
+    return sum(n for i, (n, f) in enumerate(zip(ns, fill, strict=True)) if f and mask >> i & 1)
+
+
+def _choose_cluster_drops(clusters: pl.DataFrame,
+                          repeats: dict[tuple[str, object], float] | None = None) -> pl.DataFrame:
+    """For filings whose detail overshoots the reported total by >2%, pick the subset of
     format clusters whose fair value best matches the total (exact search when few clusters)
-    and return the clusters to drop."""
+    and return the clusters to drop.
+
+    `repeats` is the fair value already taken out per filing-period as repeated lines (R7c) or
+    as a joint venture's own portfolio. It
+    counts towards the 2% test: a filing that overshot before those lines went has duplicate
+    material, and what is left of it (lines R7c could not match by name) is still for the search
+    to find, as long as the remainder overshoots at all."""
     out: list[dict] = []
     if clusters.is_empty():
         return pl.DataFrame(schema={"adsh": pl.Utf8, "ddate": pl.Date, "sig": pl.Utf8})
+    repeats = repeats or {}
     for (adsh, ddate), g in clusters.group_by(["adsh", "ddate"]):
         total = float(g["total_fv"][0])
         sigs = g["sig"].to_list()
         fvs = [float(x or 0.0) for x in g["fv"].to_list()]
         ns = g["n"].to_list()
-        if sum(fvs) <= 1.02 * total:
+        taken = repeats.get((adsh, ddate)) or 0.0
+        if sum(fvs) + taken <= 1.02 * total or (taken and sum(fvs) <= 1.003 * total):
+            # Within tolerance the search stays out, with one exception: a single group of lines
+            # that are not regular rows (cash and money-market funds, cost-less lines, headings,
+            # built member rows) whose removal leaves the reported total to 0.05%. Morgan Stanley
+            # Direct Lending's schedule ends with $69-72m of cash equivalents that its total
+            # investments exclude (1.8% over); Blackstone Secured Lending's with $124m.
+            over = sum(fvs) - total
+            if over > 0.003 * total:
+                hits = [(abs(over - fvs[i]), i) for i in range(len(sigs))
+                        if sigs[i] != "__keep__" and not _is_protected(sigs[i])
+                        and abs(over - fvs[i]) <= 0.0005 * total]
+                if hits:
+                    out.append({"adsh": adsh, "ddate": ddate, "sig": sigs[min(hits)[1]]})
             continue
         k = len(sigs)
         if k > 16:
@@ -186,9 +395,13 @@ def _choose_cluster_drops(clusters: pl.DataFrame) -> pl.DataFrame:
             k = len(sigs)
         keep_mask = sum(1 << i for i in range(k) if sigs[i] == "__keep__")
         best: tuple[float, int, int] | None = None  # (abs error, -kept_n, mask)
+        # rows that are a coarser or looser reading of the schedule: built member rows, and cash
+        # and money-market lines (part of total investments for few filers)
+        fill = [_is_coarse(s) for s in sigs]
         # exact band first; when nothing lands there, accept a wider one (filers whose
         # tagged detail is chronically a few percent short of the reported total)
         for lo, hi in ((0.95, 1.03), (0.85, 1.05), (0.8, 1.15)):
+            cands: list[tuple[float, int, int]] = []
             for mask in range(1, 1 << k):
                 if mask & keep_mask != keep_mask:
                     continue
@@ -196,11 +409,62 @@ def _choose_cluster_drops(clusters: pl.DataFrame) -> pl.DataFrame:
                 if not (lo * total <= kept <= hi * total):
                     continue
                 kept_n = sum(ns[i] for i in range(k) if mask >> i & 1)
-                cand = (abs(kept - total), -kept_n, mask)
-                if best is None or cand < best:
-                    best = cand
-            if best is not None:
+                cands.append((abs(kept - total), -kept_n, mask))
+            if cands:
+                # Regular rows go only when nothing else reconciles: if dropping defect and
+                # coarse groups alone lands within 3% of the total, the search stays among those
+                # readings. Otherwise it fits the last percent with an industry or the warrants
+                # (Trinity, Q3 2023: 45 loans, 132 warrants and 38 equity positions dropped and
+                # 11 cost-less subtotals kept, because that sum was $0.1m closer).
+                # The exception is a filing that reconciles to the dollar once a single group goes
+                # (SLR, Q4 2025: its senior lending program's 25 loans, printed without par; the
+                # rest then adds up to 100.00%). One group cannot land there by chance the way a
+                # combination of a dozen can.
+                # Rows known by name as a joint venture's go whenever the filing then reconciles
+                # within 1%: with them kept, a cash line of the same size is what fits (CION, Q2
+                # 2025: $61.0m of money-market funds against $61.1m of the venture's rows).
+                jv_mask = sum(1 << i for i in range(k) if sigs[i] == "jv_known")
+                if jv_mask and PREFER_REGULAR:
+                    cands = [c for c in cands if not c[2] & jv_mask and c[0] <= 0.01 * total] or cands
+                regular_mask = sum(1 << i for i in range(k) if _is_protected(sigs[i]))
+                safe = [c for c in cands if c[2] & regular_mask == regular_mask and c[0] <= 0.03 * total]
+                full = (1 << k) - 1
+                single = [c for c in cands if c[0] <= 0.0005 * total and (full & ~c[2]).bit_count() == 1]
+                if single and PREFER_REGULAR:
+                    cands = single
+                elif safe and PREFER_REGULAR:
+                    cands = safe
+                best = min(cands)
+                # Rows built from axis members and the filer's own tagged rows can describe the
+                # same positions (Stellus, Q1 2026: 18 issuer-level rows against 55 loans; Trinity,
+                # Q4 2025: 56 against 127 loans; PennantPark, Q4 2024: the senior loan fund's line
+                # plus cash against 92 loans). The built rows are the coarser reading and often
+                # land a little closer to the total. A reading that is nearly as close (within one
+                # point of the best, or half a point of the total), keeps fewer built rows and
+                # more rows overall is the detail.
+                best_fill = _fill_rows(best[2], ns, fill)
+                better = [
+                    (_fill_rows(c[2], ns, fill), c) for c in cands
+                    if c[0] <= max(0.005 * total, best[0] + 0.01 * total) and -c[1] > -best[1]
+                ]
+                better = [b for b in better if b[0] < best_fill]
+                if better:
+                    best = min(better)[1]
                 break
+        if best is not None:
+            # Parsimony: a group of regular-looking rows is only dropped when that moves the fit
+            # by more than 0.3% of the total. Otherwise the search trims the last few thousand
+            # dollars with whatever small group happens to fit (WhiteHorse, Q1 2026: 41 rows
+            # worth $0.4m in all).
+            err, _, mask = best
+            for i in sorted(range(k), key=lambda i: abs(fvs[i])):
+                if mask >> i & 1 or not _is_regular(sigs[i]) or abs(fvs[i]) > 0.003 * total:
+                    continue
+                kept = sum(fvs[j] for j in range(k) if mask >> j & 1) + fvs[i]
+                if abs(kept - total) <= err + 0.003 * total and kept <= 1.03 * total:
+                    mask |= 1 << i
+                    err = max(err, abs(kept - total))
+            best = (err, best[1], mask)
         if best is None:
             # no combination reconciles: still drop any single group worth more than half the
             # reported total (a category subtotal or a note-level schedule), never the core rows
@@ -215,12 +479,113 @@ def _choose_cluster_drops(clusters: pl.DataFrame) -> pl.DataFrame:
     return pl.DataFrame(out, schema={"adsh": pl.Utf8, "ddate": pl.Date, "sig": pl.Utf8})
 
 
+def _kept_errors(groups: pl.DataFrame, drops: pl.DataFrame) -> dict[tuple[str, object], float]:
+    """Distance between the kept detail and the reported total per filing-period."""
+    dropped = set(drops.select("adsh", "ddate", "sig").iter_rows()) if not drops.is_empty() else set()
+    kept: dict[tuple[str, object], list[float]] = {}
+    for adsh, ddate, sig, fv, total in groups.select("adsh", "ddate", "sig", "fv", "total_fv").iter_rows():
+        acc = kept.setdefault((adsh, ddate), [0.0, float(total)])
+        if (adsh, ddate, sig) not in dropped:
+            acc[0] += float(fv or 0.0)
+    return {k: abs(v[0] - v[1]) for k, v in kept.items()}
+
+
+def _deoverlap(values: list[float]) -> list[float]:
+    """Members of one axis that do not overlap. Filers tag a combined member beside its parts
+    (Oaktree: "control and affiliate" = "control" + "affiliate") and the same amount under two
+    member names ("affiliate" and "non-controlled affiliate"); summing them all counts those
+    positions twice. A value that equals the sum of two or more smaller ones is the combined
+    member and is left out; equal values count once."""
+    keep = sorted(set(values), reverse=True)
+    changed = True
+    while changed:
+        changed = False
+        for x in keep:
+            smaller = [y for y in keep if y < x]
+            tol = max(1000.0, 0.0001 * x)
+            if any(abs(sum(c) - x) <= tol
+                   for r in range(2, len(smaller) + 1) for c in itertools.combinations(smaller, r)):
+                keep.remove(x)
+                changed = True
+                break
+    return keep
+
+
+def _pick_total(cands: list[tuple[float, int, str]], assets: float | None,
+                partials: list[float] | None = None) -> tuple[float | None, str | None]:
+    """The reported total among the candidates (value, priority, source) of one filing-period.
+
+    Total investments cannot exceed total assets, so candidates above assets are out whenever
+    another one is not. A value that two different sources agree on (the balance-sheet line and
+    the sum of the affiliation members, say) is the total; with several such values the
+    higher-priority source wins. Next, a tagged total that equals the sum of some of one axis's
+    members (`partials`): the other members of that axis overlap them (Blue Owl 2023: "affiliated"
+    beside "controlled" and "non-controlled affiliated"; SLR 2022: a bucket repeated from the
+    affiliate table). Without any agreement a tagged total goes before an axis sum, and a total
+    that includes cash equivalents comes last; among equals the one closest to total assets is
+    taken: a lone undimensioned fact can be one category only (Saratoga, PhenixFIN)."""
+    if not (assets and assets > 0):
+        top = [c for c in cands if c[1] == 1]
+        best = max(top) if top else None
+        return (best[0], best[2]) if best else (None, None)
+    in_band = [c for c in cands if 0.3 * assets <= c[0] <= 1.2 * assets]
+    valid = [c for c in in_band if c[0] <= 1.005 * assets] or in_band
+    if not valid:
+        return None, None
+    agreed = [c for c in valid
+              if any(o[2] != c[2] and abs(o[0] - c[0]) <= 0.002 * c[0] for o in valid)]
+    if not agreed:
+        agreed = [c for c in valid
+                  if c[1] < 4 and any(abs(p - c[0]) <= 0.0002 * c[0] for p in partials or [])]
+    if agreed:
+        best = min(agreed, key=lambda c: (c[1], abs(c[0] / assets - 1)))
+    else:
+        tier = [c for c in valid if c[1] < 4] or [c for c in valid if c[1] < 5] or valid
+        best = min(tier, key=lambda c: abs(c[0] / assets - 1) + c[1] * 0.001)
+    return best[0], best[2]
+
+
 def _build_filing_totals(con: duckdb.DuckDBPyConnection) -> None:
     """Reported total investments per filing/period (temp tables total_candidates, filing_totals)."""
-    # Candidates, in order of preference: the undimensioned schedule total; the undimensioned
+    # Candidates: the undimensioned schedule total; the undimensioned
     # InvestmentsFairValueDisclosure; a single-axis fact whose member is a "total investments"
     # member (KBDC, PhenixFIN, Princeton tag the total only that way); the sum of one axis's
-    # members for affiliation / ownership-bucket axes (SLR, Oxford Square).
+    # non-overlapping members for affiliation / ownership-bucket axes (SLR, Oxford Square).
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE one_axis AS
+        SELECT DISTINCT adsh, ddate, tag, value,
+               regexp_extract(segments, '^([A-Za-z]+Axis)\\(', 1) AS axis,
+               regexp_extract(segments, '=([A-Za-z0-9_]+)\\(', 1) AS member
+        FROM raw.num
+        WHERE tag IN ('InvestmentOwnedAtFairValue', 'InvestmentsFairValueDisclosure') AND qtrs = 0
+          AND dimn = 1 AND {USD_ONLY}
+        """
+    )
+    axis_sums = []
+    partials: dict[tuple[str, object], list[float]] = {}
+    # "non-accrual" and "restricted" members cut across the categories of their axis (Nuveen
+    # Churchill, TriplePoint): they are not part of a sum
+    for adsh, ddate, axis, values in con.execute(
+        """
+        SELECT adsh, ddate, axis, list(value) FROM one_axis
+        WHERE axis IN ('InvestmentIssuerAffiliationAxis', 'InvestmentHoldingsAxis',
+                       'ConsolidatedEntitiesAxis', 'InvestmentTypeAxis')
+          AND NOT regexp_matches(member, '(?i)total|cash|non_?accrual|restrict') AND value > 0
+        GROUP BY adsh, ddate, tag, axis HAVING count(*) BETWEEN 2 AND 8
+        """
+    ).fetchall():
+        parts = _deoverlap(values)
+        if len(parts) >= 2:
+            axis_sums.append((adsh, ddate, float(sum(parts)), 4, "sum over " + axis))
+            partials.setdefault((adsh, ddate), []).extend(
+                float(sum(c)) for r in range(2, len(parts)) for c in itertools.combinations(parts, r)
+            )
+    con.register(
+        "axis_sum",
+        pl.DataFrame(axis_sums, schema={"adsh": pl.Utf8, "ddate": pl.Date, "value": pl.Float64,
+                                        "prio": pl.Int32, "source": pl.Utf8}, orient="row"),
+    )
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE total_candidates AS
@@ -236,30 +601,16 @@ def _build_filing_totals(con: duckdb.DuckDBPyConnection) -> None:
             WHERE tag IN ('InvestmentOwnedAtFairValue', 'InvestmentsFairValueDisclosure') AND qtrs = 0
               AND (segments IS NULL OR segments = '') AND {USD_ONLY}
         ),
-        one_axis AS (
-            SELECT adsh, ddate, value, tag,
-                   regexp_extract(segments, '^([A-Za-z]+Axis)\\(', 1) AS axis,
-                   regexp_extract(segments, '=([A-Za-z0-9_]+)\\(', 1) AS member
-            FROM raw.num
-            WHERE tag IN ('InvestmentOwnedAtFairValue', 'InvestmentsFairValueDisclosure') AND qtrs = 0
-              AND dimn = 1 AND {USD_ONLY}
-        ),
         total_member AS (
-            SELECT adsh, ddate, value, 3 AS prio, 'member ' || member AS source
+            SELECT adsh, ddate, value, CASE WHEN contains(member, 'CashEquivalents') THEN 5 ELSE 3 END AS prio,
+                   'member ' || member AS source
             FROM one_axis
             WHERE regexp_matches(member,
                   '^(Total)?((Portfolio|Securities)?Investments?|InvestmentsInSecurities(AndCashEquivalents)?)(AtFairValue)?Member$')
         ),
-        axis_sum AS (
-            SELECT adsh, ddate, sum(value) AS value, 4 AS prio, 'sum over ' || axis AS source
-            FROM (SELECT DISTINCT adsh, ddate, tag, axis, member, value FROM one_axis
-                  WHERE axis IN ('InvestmentIssuerAffiliationAxis', 'InvestmentHoldingsAxis',
-                                 'ConsolidatedEntitiesAxis', 'InvestmentTypeAxis')
-                    AND NOT regexp_matches(member, '(?i)total|cash'))
-            GROUP BY adsh, ddate, tag, axis HAVING count(*) BETWEEN 2 AND 6
-        ),
         cand AS (
-            SELECT * FROM undim UNION ALL SELECT * FROM total_member UNION ALL SELECT * FROM axis_sum
+            SELECT * FROM undim UNION ALL SELECT * FROM total_member
+            UNION ALL SELECT adsh, ddate, value, prio, source FROM axis_sum
         )
         SELECT c.adsh, c.ddate, c.value, c.prio, c.source, a.assets,
                a.assets > 0 AND c.value BETWEEN 0.3 * a.assets AND 1.2 * a.assets AS in_band
@@ -267,28 +618,56 @@ def _build_filing_totals(con: duckdb.DuckDBPyConnection) -> None:
         WHERE c.value > 0
         """
     )
+    picked = [
+        (adsh, ddate, *_pick_total([tuple(c) for c in cands], assets, partials.get((adsh, ddate))))
+        for adsh, ddate, assets, cands in con.execute(
+            """
+            SELECT adsh, ddate, any_value(assets), list((value, prio, source))
+            FROM total_candidates GROUP BY 1, 2
+            """
+        ).fetchall()
+    ]
+    # FS KKR Capital and its sister funds list every loan at its full commitment and take the
+    # undrawn part off per category ("Funded senior secured loans - first lien 9,336.2; Unfunded
+    # loan commitments (807.1); net 8,529.1"). The balance-sheet total is net, the rows add up to
+    # the funded figure: 7% more at FSK, which sent the R9 search looking for $1bn of rows to
+    # drop (its $1.4bn joint venture in most quarters). Compare the rows with the gross total.
+    # (Capped at a quarter of the total: NMF SLF I once tagged its whole portfolio as unfunded.)
+    unfunded = {
+        (adsh, ddate): float(v)
+        for adsh, ddate, v in con.execute(
+            """
+            SELECT u.adsh, u.ddate, sum(abs(u.value))
+            FROM one_axis u
+            WHERE u.tag = 'InvestmentOwnedAtFairValue' AND starts_with(u.member, 'Unfunded')
+              AND EXISTS (SELECT 1 FROM one_axis f WHERE f.adsh = u.adsh AND f.ddate = u.ddate
+                          AND f.tag = u.tag AND f.axis = u.axis AND starts_with(f.member, 'Funded'))
+            GROUP BY 1, 2
+            """
+        ).fetchall()
+    }
+    picked = [
+        (adsh, ddate, total + unfunded[(adsh, ddate)], source + " + unfunded commitments netted per category")
+        if (adsh, ddate) in unfunded and total and 0.005 * total <= unfunded[(adsh, ddate)] <= 0.25 * total
+        else (adsh, ddate, total, source)
+        for adsh, ddate, total, source in picked
+    ]
+    con.register(
+        "picked_totals",
+        pl.DataFrame(picked, schema={"adsh": pl.Utf8, "ddate": pl.Date, "total_fv": pl.Float64,
+                                     "total_source": pl.Utf8}, orient="row"),
+    )
     con.execute(
         """
         CREATE OR REPLACE TEMP TABLE filing_totals AS
         WITH a AS (
             SELECT adsh, ddate, max(value) AS assets FROM raw.num
             WHERE tag = 'Assets' AND qtrs = 0 AND (segments IS NULL OR segments = '') GROUP BY 1, 2
-        ),
-        best AS (
-            SELECT adsh, ddate,
-                   coalesce(
-                       arg_min(value, abs(value / assets - 1) + prio * 0.001) FILTER (WHERE in_band),
-                       max(value) FILTER (WHERE (assets IS NULL OR assets <= 0) AND prio = 1)
-                   ) AS total_fv,
-                   coalesce(
-                       arg_min(source, abs(value / assets - 1) + prio * 0.001) FILTER (WHERE in_band),
-                       arg_max(source, value) FILTER (WHERE (assets IS NULL OR assets <= 0) AND prio = 1)
-                   ) AS total_source
-            FROM total_candidates GROUP BY 1, 2
         )
-        SELECT adsh, ddate, b.total_fv, b.total_source, a.assets FROM best b FULL JOIN a USING (adsh, ddate)
+        SELECT adsh, ddate, b.total_fv, b.total_source, a.assets FROM picked_totals b FULL JOIN a USING (adsh, ddate)
         """
     )
+    con.execute("DROP TABLE IF EXISTS one_axis")
 
 
 def _camel_expr(col: str) -> str:
@@ -350,15 +729,26 @@ def _apply_ix_facts(con: duckdb.DuckDBPyConnection) -> None:
         f"""
         INSERT INTO ix_override
         WITH ix AS (
-            SELECT adsh, ddate, count(DISTINCT identifier) AS n_ix FROM raw.ix_facts
-            WHERE tag IN ({fv}) AND uom = 'USD' GROUP BY 1, 2
+            SELECT adsh, ddate, count(DISTINCT identifier) AS n_ix, sum(value) AS fv_ix
+            FROM (SELECT DISTINCT adsh, ddate, identifier, value FROM raw.ix_facts
+                  WHERE tag IN ({fv}) AND uom = 'USD')
+            GROUP BY 1, 2
         ),
         bulk AS (
-            SELECT adsh, ddate, count(DISTINCT identifier) AS n_bulk FROM facts_num
-            WHERE tag IN ({fv}) AND identifier <> '' GROUP BY 1, 2
+            SELECT adsh, ddate, count(DISTINCT identifier) AS n_bulk, sum(value) AS fv_bulk
+            FROM (SELECT DISTINCT adsh, ddate, identifier, value FROM facts_num
+                  WHERE tag IN ({fv}) AND identifier <> '')
+            GROUP BY 1, 2
         )
         SELECT ix.adsh, ix.ddate FROM ix LEFT JOIN bulk USING (adsh, ddate)
-        WHERE ix.n_ix > 1.02 * coalesce(bulk.n_bulk, 0) AND ix.n_ix >= 20
+        LEFT JOIN filing_totals t USING (adsh, ddate)
+        WHERE ix.n_ix >= 20
+          AND (ix.n_ix > 1.02 * coalesce(bulk.n_bulk, 0)
+               -- the same holdings with values missing: Gladstone Capital's bulk rows are all
+               -- there but add up to 94-97% of the filing's (two tranches under one label keep
+               -- one value); the filing's own facts add up to the reported total
+               OR (ix.n_ix >= bulk.n_bulk AND ix.fv_ix > 1.003 * bulk.fv_bulk AND t.total_fv > 0
+                   AND abs(ix.fv_ix / t.total_fv - 1) < abs(bulk.fv_bulk / t.total_fv - 1)))
         """
     )
     con.execute(
@@ -448,11 +838,19 @@ def _build_member_axis_rows(con: duckdb.DuckDBPyConnection) -> None:
             FROM lc l LEFT JOIN ic USING (adsh, ddate)
             LEFT JOIN filing_totals t USING (adsh, ddate)
         ),
+        -- a joint venture or senior loan program broken down by industry, currency, issuer or
+        -- type is the venture's own portfolio, not the BDC's (Bain Capital Specialty Finance:
+        -- 30 industry x currency lines of its International Senior Loan Program, $700m). A filing
+        -- with its own identifier-axis schedule never needs those lines as fill-in rows.
+        leaf AS (SELECT *, {_jv_expr()} AS jv FROM member_leaf),
+        jv_n AS (SELECT adsh, ddate, jv, count(*) AS n_jv FROM leaf WHERE jv <> '' GROUP BY 1, 2, 3),
         chosen AS (
             SELECT m.adsh, m.ddate, m.segments, m.toks, mo.src
-            FROM member_leaf m JOIN mode mo USING (adsh, ddate)
+            FROM leaf m JOIN mode mo USING (adsh, ddate)
+            LEFT JOIN jv_n j ON j.adsh = m.adsh AND j.ddate = m.ddate AND j.jv = m.jv
             WHERE mo.src = 'member'
-               OR (mo.src = 'member_fill' AND NOT list_contains(mo.ident_fvs, m.fv))
+               OR (mo.src = 'member_fill' AND NOT list_contains(mo.ident_fvs, m.fv)
+                   AND coalesce(j.n_jv, 0) < {JV_BREAKDOWN_MIN_ROWS})
         ),
         tok AS (
             SELECT adsh, ddate, segments, src, unnest(toks) AS tok FROM chosen
@@ -484,13 +882,22 @@ def _build_member_axis_rows(con: duckdb.DuckDBPyConnection) -> None:
         GROUP BY s.adsh, s.ddate, s.segments
         """
     )
+    # what the JV rule above took out, per filing-period (counts towards the R9 overshoot test)
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE jv_taken AS
+        WITH leaf AS (SELECT *, {_jv_expr()} AS jv FROM member_leaf),
+        jv_n AS (SELECT adsh, ddate, jv, count(*) AS n_jv, sum(fv) AS fv FROM leaf WHERE jv <> '' GROUP BY 1, 2, 3)
+        SELECT adsh, ddate, sum(fv) AS fv FROM jv_n WHERE n_jv >= {JV_BREAKDOWN_MIN_ROWS} GROUP BY 1, 2
+        """
+    )
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE facts_member AS
-        SELECT n.adsh, n.ddate, m.identifier, m.jv_entity, n.segments, n.tag, n.value, n.footnote,
+        SELECT n.adsh, n.ddate, m.identifier, m.jv_entity, n.segments, {NUM_TAG_EXPR} AS tag, n.value, n.footnote,
                m.src, m.axis_set
         FROM raw.num n JOIN member_ident m ON m.adsh = n.adsh AND m.ddate = n.ddate AND m.segments = n.segments
-        WHERE n.qtrs = 0 AND n.tag IN ({", ".join(f"'{t}'" for t in NUM_TAGS)}) AND {USD_ONLY}
+        WHERE n.qtrs = 0 AND {NUM_TAG_FILTER} AND {USD_ONLY}
         """
     )
 
@@ -549,16 +956,47 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                  ELSE regexp_extract(segments, '{IDENT_RE}', 1) END
         """
     )
+    # One identifier per issuer, the tranches told apart by the type axis, and the issuer's total
+    # tagged on the identifier alone (MidCap's 10-KT for December 2022: "Lash OpCo, LLC" carries
+    # $42.8m as a term loan, -$0.03m as a revolver and $42.8m again without a type). Summed per
+    # identifier that is twice the schedule. In such a filing-period the type member becomes part
+    # of the identifier; the bare identifier is then the issuer's subtotal and goes with R6.
+    type_member = _member_expr("InvestmentTypeAxis")
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE split_mode AS
+        WITH f AS (
+            SELECT DISTINCT adsh, ddate, regexp_extract(segments, '{IDENT_RE}', 1) AS ident,
+                   coalesce({type_member}, '') AS tm, value
+            FROM raw.num
+            WHERE qtrs = 0 AND segments LIKE '%InvestmentIdentifierAxis%'
+              AND tag IN ({", ".join(f"'{t}'" for t in FV_TAGS)}) AND {USD_ONLY}
+        ),
+        g AS (
+            SELECT adsh, ddate, ident, count(DISTINCT tm) FILTER (WHERE tm <> '') AS n_typed,
+                   sum(value) FILTER (WHERE tm <> '') AS typed_sum, max(value) FILTER (WHERE tm = '') AS plain
+            FROM f GROUP BY 1, 2, 3
+        )
+        SELECT adsh AS sm_adsh, ddate AS sm_ddate FROM g GROUP BY 1, 2
+        HAVING count(*) FILTER (WHERE n_typed >= 2 AND abs(plain - typed_sum) <= greatest(0.005 * abs(plain), 2000))
+               >= {SPLIT_MODE_MIN_ISSUERS}
+        """
+    )
+    ident_sql = (
+        f"CASE WHEN sm.sm_adsh IS NOT NULL AND {type_member} IS NOT NULL "
+        f"THEN ident_text(segments) || ' | ' || {_camel_expr(type_member)} ELSE ident_text(segments) END"
+    )
+    split_join = "LEFT JOIN split_mode sm ON sm.sm_adsh = adsh AND sm.sm_ddate = ddate"
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE facts_num AS
-        SELECT adsh, ddate, ident_text(segments) AS identifier,
+        SELECT adsh, ddate, {ident_sql} AS identifier,
                coalesce({_member_expr("LegalEntityAxis")}, '') AS legal_entity,
                {_jv_expr()} AS jv_entity,
-               segments, tag, value, footnote
-        FROM raw.num
+               segments, {NUM_TAG_EXPR} AS tag, value, footnote
+        FROM raw.num {split_join}
         WHERE qtrs = 0 AND segments LIKE '%InvestmentIdentifierAxis%'
-          AND tag IN ({", ".join(f"'{t}'" for t in NUM_TAGS)})
+          AND {NUM_TAG_FILTER}
           AND {USD_ONLY}
         """
     )
@@ -567,11 +1005,11 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE facts_txt AS
-        SELECT adsh, ddate, ident_text(segments) AS identifier,
+        SELECT adsh, ddate, {ident_sql} AS identifier,
                coalesce({_member_expr("LegalEntityAxis")}, '') AS legal_entity,
                {_jv_expr()} AS jv_entity,
                tag, value
-        FROM raw.txt
+        FROM raw.txt {split_join}
         WHERE segments LIKE '%InvestmentIdentifierAxis%'
           AND tag IN ({", ".join(f"'{t}'" for t in TXT_TAGS)})
         UNION ALL
@@ -595,15 +1033,15 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         CREATE OR REPLACE TEMP TABLE footnotes AS
         SELECT adsh, ddate, identifier, legal_entity, footnote
         FROM (
-            SELECT adsh, ddate, ident_text(segments) AS identifier,
+            SELECT adsh, ddate, {ident_sql} AS identifier,
                    coalesce({_member_expr("LegalEntityAxis")}, '') AS legal_entity,
                    unnest(string_split(footnote, ' | ')) AS footnote
-            FROM raw.num WHERE segments LIKE '%InvestmentIdentifierAxis%' AND footlen > 0
+            FROM raw.num {split_join} WHERE segments LIKE '%InvestmentIdentifierAxis%' AND footlen > 0
             UNION ALL
-            SELECT adsh, ddate, ident_text(segments),
+            SELECT adsh, ddate, {ident_sql},
                    coalesce({_member_expr("LegalEntityAxis")}, ''),
                    unnest(string_split(footnote, ' | '))
-            FROM raw.txt WHERE segments LIKE '%InvestmentIdentifierAxis%' AND footlen > 0
+            FROM raw.txt {split_join} WHERE segments LIKE '%InvestmentIdentifierAxis%' AND footlen > 0
             UNION ALL
             SELECT n.adsh, n.ddate, m.identifier, '', unnest(string_split(n.footnote, ' | '))
             FROM raw.num n JOIN member_ident m ON m.adsh = n.adsh AND m.ddate = n.ddate AND m.segments = n.segments
@@ -668,7 +1106,7 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         SELECT * EXCLUDE (jv_entity, fair_value, cost, spread, rate, pik_rate, shares),
                -- (legal-entity rows are diverted below)
                coalesce(fair_value, fair_value_alt, fair_value_alt2) AS fair_value,
-               coalesce(cost, cost_alt, cost_alt2) AS cost,
+               coalesce(cost, cost_alt, cost_alt2, cost_alt3) AS cost,
                -- a few filers tag some spreads a hundredfold too small (Morgan Stanley Direct
                -- Lending, Q2 2026: 0.0005 for a 5% spread); no loan spread is under 50 bp
                CASE WHEN coalesce(spread, spread_alt, spread_alt2) > 0
@@ -732,6 +1170,7 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
             }
         )
         parent_rows.extend({"identifier": i, "parent": par} for par in candidate_parents(i))
+    _strip_shared_sequence(parsed_rows)
     parsed = pl.DataFrame(
         parsed_rows,
         schema={
@@ -849,6 +1288,35 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         FROM cand c JOIN decide d USING (adsh, ddate) WHERE d.go
         """
     )
+    # Third pass: smaller rows without principal in such a filing-period, judged against the same
+    # identifier at another date. Runway Growth's 10-Q for June 2025 tags a $48k warrant as $48m
+    # and three warrants' cost at $1.75bn, $144m and $141m: cost a thousand times the cost
+    # reported elsewhere (or, without cost, a fair value 300-3000 times the other date's).
+    con.execute(
+        """
+        INSERT INTO unit_fixes
+        WITH bad AS (
+            SELECT adsh, ddate FROM unit_fixes WHERE fix = 'value_div_1000' GROUP BY 1, 2 HAVING count(*) >= 3
+        ),
+        cand AS (
+            SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, n.fair_value, n.cost, f.cik
+            FROM pivot_num n JOIN bad USING (adsh, ddate) JOIN core.filings f ON f.adsh = n.adsh
+            WHERE n.principal IS NULL AND (n.fair_value > 0 OR n.cost > 0)
+              AND NOT EXISTS (SELECT 1 FROM unit_fixes u WHERE u.adsh = n.adsh AND u.ddate = n.ddate
+                              AND u.identifier = n.identifier AND u.legal_entity = n.legal_entity)
+        ),
+        other AS (
+            SELECT f.cik, n.identifier, n.ddate, n.fair_value, n.cost
+            FROM pivot_num n JOIN core.filings f ON f.adsh = n.adsh
+            WHERE n.identifier IN (SELECT identifier FROM cand)
+              AND NOT EXISTS (SELECT 1 FROM bad b WHERE b.adsh = n.adsh AND b.ddate = n.ddate)
+        )
+        SELECT DISTINCT c.adsh, c.ddate, c.identifier, c.legal_entity, 'value_div_1000'
+        FROM cand c JOIN other o ON o.cik = c.cik AND o.identifier = c.identifier AND o.ddate <> c.ddate
+        WHERE CASE WHEN c.cost > 0 AND o.cost > 0 THEN c.cost / o.cost BETWEEN 700 AND 1400
+                   ELSE c.fair_value > 0 AND o.fair_value > 0 AND c.fair_value / o.fair_value BETWEEN 300 AND 3000 END
+        """
+    )
     con.execute(
         """
         UPDATE pivot_num SET fair_value = fair_value / 1000, cost = cost / 1000
@@ -932,13 +1400,13 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
     con.execute(
         """
         CREATE OR REPLACE TEMP MACRO has_total_token(i) AS
-            regexp_matches(i, '(?i)(^|[\\s,|(-])total($|[\\s,|)-])')
+            regexp_matches(i, '(?i)(^|[\\s,|(-])total($|[\\s:,|)-])')
         """
     )
     con.execute(
         """
         CREATE OR REPLACE TEMP MACRO strip_total_token(i) AS
-            trim(regexp_replace(regexp_replace(i, '(?i)(^|[\\s,|(-])total($|[\\s,|)-])', '\\1', 'g'),
+            trim(regexp_replace(regexp_replace(i, '(?i)(^|[\\s,|(-])total($|[\\s:,|)-])', '\\1', 'g'),
                                 '\\s{2,}', ' ', 'g'), ' ,|-')
         """
     )
@@ -952,6 +1420,80 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         FROM pivot_num WHERE cost IS NULL AND fair_value IS NULL
         """
     )
+    # R1b. One position whose facts sit on two identifiers that differ only in their numbers: the
+    #      filer tagged the fair value with last quarter's label ("... First-lien loan ($46,945
+    #      par, due 12/2027) ...") and cost and par with this quarter's ("... ($51,233 par ...").
+    #      Left alone, the loan shows cost and no fair value - a mark of zero - and its fair value
+    #      is a stray cost-less line. MidCap Financial has about six such loans a quarter in
+    #      2023-25 ($1.1bn in all), Sixth Street four, Main Street two or three a quarter.
+    split = con.execute(
+        """
+        WITH k AS (
+            SELECT adsh, ddate, identifier, legal_entity, fair_value, cost,
+                   regexp_replace(lower(identifier), '[^a-z]+', '', 'g') AS k,
+                   -- "AVE Holdings I Corp | ..." against "AVE Holdings I Corp (fka Amerivet ...) | ..."
+                   regexp_replace(lower(regexp_replace(identifier, '[(][^)]*[)]', ' ', 'g')), '[^a-z]+', '', 'g') AS k2
+            FROM pivot_num WHERE src = 'ident'
+        )
+        SELECT a.adsh, a.ddate, a.legal_entity, a.identifier, b.identifier, a.fair_value, b.cost, a.k <> b.k AS loose
+        FROM k a JOIN k b USING (adsh, ddate, legal_entity, k2)
+        WHERE a.cost IS NULL AND a.fair_value > 0 AND b.cost > 0 AND coalesce(b.fair_value, 0) = 0
+          AND a.identifier <> b.identifier AND length(a.k2) > 20
+          AND a.fair_value BETWEEN 0.2 * b.cost AND 2 * b.cost
+          AND (a.k = b.k OR a.fair_value BETWEEN 0.5 * b.cost AND 1.3 * b.cost)
+          -- "Volusion | Preferred Member Units 1.2" repeats the fair value of "... Units 1", which
+          -- has its own cost: an affiliate-table line (R2c), not the missing half of "... Units 3"
+          AND NOT EXISTS (SELECT 1 FROM k c WHERE c.adsh = a.adsh AND c.ddate = a.ddate
+                            AND c.legal_entity = a.legal_entity AND c.k2 = a.k2
+                            AND c.identifier <> a.identifier AND c.cost IS NOT NULL
+                            AND c.fair_value = a.fair_value)
+        """
+    ).fetchall()
+    used_a: set[tuple] = set()
+    used_b: set[tuple] = set()
+    split_pairs = []
+    # labels that differ only in their numbers first, then those that also differ in a parenthetical
+    for adsh, ddate, le, a_ident, b_ident, fv, cost, _loose in sorted(split, key=lambda r: (r[7], abs(r[5] - r[6]))):
+        if (adsh, ddate, le, a_ident) in used_a or (adsh, ddate, le, b_ident) in used_b:
+            continue
+        used_a.add((adsh, ddate, le, a_ident))
+        used_b.add((adsh, ddate, le, b_ident))
+        split_pairs.append((adsh, ddate, le, a_ident, b_ident, fv))
+    con.register(
+        "split_pairs",
+        pl.DataFrame(split_pairs, schema={"adsh": pl.Utf8, "ddate": pl.Date, "legal_entity": pl.Utf8,
+                                          "a_ident": pl.Utf8, "b_ident": pl.Utf8, "fv": pl.Float64}, orient="row"),
+    )
+    con.execute(
+        """
+        UPDATE pivot_num AS b SET fair_value = p.fv FROM split_pairs p
+        WHERE b.adsh = p.adsh AND b.ddate = p.ddate AND b.legal_entity = p.legal_entity AND b.identifier = p.b_ident;
+        INSERT INTO excluded SELECT adsh, ddate, a_ident, legal_entity, 'split_fact_twin' FROM split_pairs
+        """
+    )
+    # R1c. Rows with cost and no fair value that make up most of the filing-period are another
+    #      table: Saratoga's 10-Qs of February and November 2022 list the 360 loans of its CLO at
+    #      cost on the same member axes ($650-680m beside a $1bn schedule). A few such rows among
+    #      many complete ones are positions written down to nothing (see the end of the build).
+    con.execute(
+        """
+        INSERT INTO excluded
+        SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, 'cost_only_schedule'
+        FROM pivot_num n
+        JOIN (
+            SELECT p.adsh, p.ddate FROM pivot_num p
+            WHERE NOT EXISTS (SELECT 1 FROM excluded e WHERE e.adsh = p.adsh AND e.ddate = p.ddate
+                                AND e.identifier = p.identifier AND e.legal_entity = p.legal_entity)
+            GROUP BY 1, 2
+            HAVING count(*) FILTER (WHERE p.fair_value IS NULL AND p.cost > 0) >= 50
+               AND count(*) FILTER (WHERE p.fair_value IS NULL AND p.cost > 0) >= 0.5 * count(*)
+               AND count(*) FILTER (WHERE p.fair_value IS NOT NULL) >= 20
+        ) b USING (adsh, ddate)
+        WHERE n.fair_value IS NULL AND n.cost > 0
+          AND NOT EXISTS (SELECT 1 FROM excluded e WHERE e.adsh = n.adsh AND e.ddate = n.ddate
+                            AND e.identifier = n.identifier AND e.legal_entity = n.legal_entity)
+        """
+    )
     # R2. Cost missing and fair value <= 0: the unamortized-fee marks of unfunded commitments
     #     that some filers tag per commitment line (the SOI already totals them).
     con.execute(
@@ -959,6 +1501,20 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         INSERT INTO excluded
         SELECT adsh, ddate, identifier, legal_entity, 'no_cost_nonpositive_fv'
         FROM pivot_num n WHERE cost IS NULL AND fair_value <= 0
+          AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+        """
+    )
+    # R2d. Undrawn commitment lines: "Groundworks, LLC, First lien - Undrawn" with a commitment of
+    #      $2.9m as principal, a fair value of $2k and a cost of -$15k. Nothing is lent, so it is
+    #      not a holding, and its "mark" of 0% would read as a distressed loan. New Mountain's
+    #      funds and PennantPark list 40-100 of these per quarter.
+    con.execute(
+        """
+        INSERT INTO excluded
+        SELECT adsh, ddate, identifier, legal_entity, 'unfunded_commitment'
+        FROM pivot_num n
+        WHERE regexp_matches(n.identifier, '(?i)\\b(undrawn|unfunded)\\b') AND n.principal > 0
+          AND abs(coalesce(n.fair_value, 0)) < 0.05 * n.principal AND abs(coalesce(n.cost, 0)) < 0.05 * n.principal
           AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
         """
     )
@@ -1001,6 +1557,45 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
           AND is_live(b.adsh, b.ddate, b.identifier, b.legal_entity)
         """
     )
+    # R2c'. The same under another name: the affiliate table still calls the company by its old
+    #       name ("Johnson Downie Opco" for Main Street's CenterPeak, $21.5m every quarter of
+    #       2024-25; "Red Dog Operations" for Capital Southwest's Kindred Pet). The issuer has no
+    #       row with cost at all, the fair value equals a complete row's to the dollar and is not a
+    #       round number (a filer that reports in $0.1m has such matches by chance), and the two
+    #       are the same kind of instrument where the text says.
+    con.execute(
+        """
+        INSERT INTO excluded
+        WITH live AS (
+            SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, n.fair_value, n.cost,
+                   p.issuer_norm, p.instrument_type, coalesce(p.is_debt_text, FALSE) AS is_debt_text
+            FROM pivot_num n JOIN parsed_idents p ON p.identifier = n.identifier
+            WHERE is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+        ),
+        st AS (SELECT adsh, ddate, avg((cost IS NOT NULL)::INT) AS cost_share FROM live GROUP BY 1, 2),
+        iss AS (
+            SELECT adsh, ddate, legal_entity, issuer_norm FROM live
+            GROUP BY 1, 2, 3, 4 HAVING count(cost) = 0
+        ),
+        cand AS (
+            SELECT a.adsh, a.ddate, a.identifier, a.legal_entity, a.issuer_norm AS a_iss,
+                   b.issuer_norm AS b_iss, a.fair_value % 100000 <> 0 AS exact
+            FROM live a
+            JOIN st ON st.adsh = a.adsh AND st.ddate = a.ddate AND st.cost_share >= 0.8
+            JOIN iss i ON i.adsh = a.adsh AND i.ddate = a.ddate AND i.legal_entity = a.legal_entity
+                 AND i.issuer_norm = a.issuer_norm
+            JOIN live b ON b.adsh = a.adsh AND b.ddate = a.ddate AND b.legal_entity = a.legal_entity
+                 AND b.cost IS NOT NULL AND b.fair_value = a.fair_value AND b.issuer_norm <> a.issuer_norm
+            WHERE a.cost IS NULL AND a.fair_value >= 100000 AND a.issuer_norm <> ''
+              AND (a.instrument_type = 'unknown' OR b.instrument_type = 'unknown'
+                   OR a.is_debt_text = b.is_debt_text)
+        ),
+        -- a round value counts once another line of the same old name matches the same company
+        pairs AS (SELECT DISTINCT adsh, ddate, legal_entity, a_iss, b_iss FROM cand WHERE exact)
+        SELECT DISTINCT c.adsh, c.ddate, c.identifier, c.legal_entity, 'fv_only_twin'
+        FROM cand c JOIN pairs p USING (adsh, ddate, legal_entity, a_iss, b_iss)
+        """
+    )
     # (R3, an unconditional drop of fair-value-only rows in filings that tag cost everywhere,
     #  removed OFS's equity positions; the reconciliation-gated 'no_cost' group in R9 covers it.)
     # R3b. Pipe-format filers ("Issuer | instrument | affiliation"): a row whose identifier has
@@ -1038,6 +1633,39 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         FROM pivot_num n JOIN parsed_idents p ON p.identifier = n.identifier
         WHERE p.is_total_row AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
           AND n.principal IS NULL AND n.shares IS NULL AND n.rate IS NULL
+        """
+    )
+    # R4b. "Sub-total: Education Technology (1.3%)", "Subtotal Affiliated Investments": never a
+    #      holding, whatever facts the filer hung on the line (Trinity sums cost and principal on
+    #      them, so R4 lets them through and the R9 search then drops real loans to make room).
+    con.execute(
+        """
+        INSERT INTO excluded
+        SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, 'total_row'
+        FROM pivot_num n
+        WHERE regexp_matches(n.identifier, '(?i)(^|[^a-z])sub-?\\s?totals?($|[^a-z])')
+          AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+        """
+    )
+    # R4c. A line made of category words only ("Controlled Affiliated Investments", "First Lien -
+    #      Secured Debt", "Non-Controlled/Non-Affiliated Investments, Second Lien - Secured Debt")
+    #      names no company, so it is a heading even when the filer hung cost or principal on it.
+    #      Sixth Street's $62m "Controlled Affiliated Investments" line is 1.9% of its total: under
+    #      the 2% at which the R9 search starts, so nothing else would remove it.
+    con.execute(
+        """
+        INSERT INTO excluded
+        SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, 'total_row'
+        FROM pivot_num n
+        WHERE n.shares IS NULL AND n.rate IS NULL AND n.spread IS NULL AND n.pik_rate IS NULL
+          AND length(n.identifier) < 150
+          AND regexp_full_match(lower(n.identifier),
+                '(\\W|_|non|controlled|control|affiliated|affiliates?|unaffiliated|investments?|in|and|of|debt|'
+                'equity|first|second|lien|senior|secured|unsecured|subordinated|junior|loans?|notes?|bonds?|'
+                'securities|other|preferred|common|stocks?|warrants?|portfolio|company|companies|total|net|'
+                'assets|united|states|structured|products|mezzanine|unitranche|term|private|credit)+')
+          AND regexp_matches(lower(n.identifier), 'investments?|debt|equity|lien|loans|securities|notes|stock|warrants')
+          AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
         """
     )
     # R5. Same identifier reported both with and without a LegalEntityAxis member: keep the
@@ -1111,6 +1739,199 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                OR abs(h.cost - (a.tot_cost - h.cost)) <= 0.01 * greatest(h.cost, 1))
         """
     )
+    # R7d. Rows measured against another entity's net assets: a joint venture's own portfolio
+    #      printed in the notes in the layout of the BDC's schedule and tagged on the same axis,
+    #      with no member to tell them apart (see _other_base_rows). Left in, they overshoot the
+    #      reported total and the R9 search drops an arbitrary slice of real loans to make room
+    #      (Morgan Stanley Direct Lending 2026: $280-325m; Blackstone Private Credit: $5-7bn).
+    navs = {
+        (a, d): v for a, d, v in con.execute(
+            """
+            SELECT adsh, ddate, max(value) FROM raw.num
+            WHERE tag IN ('StockholdersEquity', 'NetAssets', 'AssetsNet') AND qtrs = 0
+              AND (segments IS NULL OR segments = '') AND uom = 'USD' AND value > 0
+            GROUP BY 1, 2
+            """
+        ).fetchall()
+    }
+    other_base: list[tuple] = []
+    own_base: list[tuple] = []
+    for adsh, ddate, rows in con.execute(
+        """
+        SELECT n.adsh, n.ddate, list((n.identifier, n.fair_value, n.pct_net_assets))
+        FROM pivot_num n
+        WHERE n.fair_value > 0 AND n.pct_net_assets > 0 AND n.src = 'ident'
+          AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+        GROUP BY 1, 2 HAVING count(*) >= 20
+        """
+    ).fetchall():
+        other, own = _other_base_rows([tuple(r) for r in rows], navs.get((adsh, ddate)))
+        other_base.extend((adsh, ddate, ident) for ident in other)
+        own_base.extend((adsh, ddate, ident) for ident in own)
+    base_schema = {"adsh": pl.Utf8, "ddate": pl.Date, "identifier": pl.Utf8}
+    con.register("other_base_rows", pl.DataFrame(other_base, schema=base_schema, orient="row"))
+    # rows on the BDC's own base are its own schedule: R9 may not drop them as a note schedule
+    con.register("own_base_df", pl.DataFrame(own_base, schema=base_schema, orient="row"))
+    con.execute("CREATE OR REPLACE TEMP TABLE own_base_rows AS SELECT DISTINCT * FROM own_base_df")
+    con.execute(
+        """
+        INSERT INTO excluded SELECT adsh, ddate, identifier, '', 'jv_portfolio' FROM other_base_rows;
+        INSERT INTO jv_taken
+        SELECT n.adsh, n.ddate, n.fair_value FROM pivot_num n JOIN other_base_rows o USING (adsh, ddate, identifier);
+        INSERT INTO core.holdings_jv
+        SELECT f.cik, n.ddate, n.adsh, 'joint venture (own net-asset base)', n.identifier, n.fair_value, n.cost,
+               n.principal, n.rate, n.spread, n.pik_rate
+        FROM pivot_num n JOIN other_base_rows o USING (adsh, ddate, identifier) JOIN core.filings f USING (adsh)
+        """
+    )
+    # R7e. Rows named after an entity the BDC holds: "CION/EagleTree, Carestream Health Holdings,
+    #      Inc., Common Stock, Equity" in a filing that also lists "CION/EagleTree Partners, LLC,
+    #      Participating Preferred Shares". The prefixed rows are that joint venture's portfolio
+    #      (15-22 rows, $50-90m at CION), already counted through the BDC's interest in it. The
+    #      prefix must come before the first comma on at least 8 rows, be followed by at least 5
+    #      different company names, not be a category ("First Lien Debt, ..."), and start the name
+    #      of another row's issuer.
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE named_jv_rows AS
+        WITH live AS (
+            SELECT n.adsh, n.ddate, n.identifier, n.legal_entity,
+                   trim(split_part(n.identifier, ',', 1)) AS s1, trim(split_part(n.identifier, ',', 2)) AS s2
+            FROM pivot_num n
+            WHERE is_live(n.adsh, n.ddate, n.identifier, n.legal_entity) AND n.src = 'ident'
+        ),
+        tot AS (SELECT adsh, ddate, count(*) AS n_all FROM live GROUP BY 1, 2),
+        grp AS (
+            SELECT adsh, ddate, s1, count(*) AS n
+            FROM live
+            WHERE position('|' IN identifier) = 0 AND position(',' IN identifier) > 0 AND length(s1) BETWEEN 4 AND 40
+              AND NOT regexp_matches(s1, '(?i)\\b(investments?|debt|liens?|equity|secured|loans?|securities|company|'
+                                         'portfolio|senior|common|preferred|warrants?|notes?|bonds?|industry|total)\\b')
+            GROUP BY 1, 2, 3
+            HAVING count(*) >= 8
+               AND count(DISTINCT s2) FILTER (WHERE regexp_matches(
+                       s2, '(?i)\\b(inc|llc|corp|corporation|ltd|limited|lp|l\\.p\\.|holdings?|company|partners|group)\\b\\.?$')) >= 5
+        )
+        SELECT l.adsh, l.ddate, l.identifier, l.legal_entity, g.s1
+        FROM live l JOIN grp g USING (adsh, ddate, s1) JOIN tot t USING (adsh, ddate)
+        WHERE g.n <= 0.3 * t.n_all
+          AND EXISTS (SELECT 1 FROM live o WHERE o.adsh = l.adsh AND o.ddate = l.ddate AND o.s1 <> g.s1
+                      AND starts_with(o.s1, g.s1 || ' ')
+                      AND regexp_matches(o.identifier, '(?i)\\b(llc|lp|l\\.p\\.|inc|ltd|partners|fund|jv)\\b'))
+        """
+    )
+    # The same joint venture's rows in the quarters where the filer left the prefix off (CION,
+    # from mid-2025: "Carestream Health Holdings, Inc., Common Stock, Healthcare & ..."): rows
+    # that begin like a row known as the venture's in another quarter of the same BDC - company
+    # and the start of the instrument, 30 letters. The venture lends to some of the BDC's own
+    # borrowers, so the name alone does not decide: R9 makes these rows a group of their own
+    # ("jv_known") only where they also lack the footnote or the layout of the schedule's rows.
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE jv_core_hits AS
+        WITH cores AS (
+            SELECT DISTINCT f.cik,
+                   substr(regexp_replace(lower(substr(j.identifier, length(j.s1) + 2)), '[^a-z0-9]', '', 'g'), 1, 30) AS core
+            FROM named_jv_rows j JOIN core.filings f USING (adsh)
+        ),
+        live AS (
+            SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, f.cik,
+                   regexp_replace(lower(n.identifier), '[^a-z0-9]', '', 'g') AS k
+            FROM pivot_num n JOIN core.filings f USING (adsh)
+            WHERE f.cik IN (SELECT cik FROM cores) AND n.src = 'ident'
+              AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+        )
+        SELECT DISTINCT l.adsh, l.ddate, l.identifier, l.legal_entity
+        FROM live l JOIN cores c ON c.cik = l.cik AND length(c.core) >= 20 AND starts_with(l.k, c.core)
+        WHERE (l.adsh, l.ddate, l.identifier, l.legal_entity)
+              NOT IN (SELECT (adsh, ddate, identifier, legal_entity) FROM named_jv_rows)
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO excluded SELECT adsh, ddate, identifier, legal_entity, 'jv_portfolio' FROM named_jv_rows;
+        INSERT INTO jv_taken
+        SELECT n.adsh, n.ddate, n.fair_value FROM pivot_num n JOIN named_jv_rows o USING (adsh, ddate, identifier, legal_entity);
+        INSERT INTO core.holdings_jv
+        SELECT f.cik, n.ddate, n.adsh, 'joint venture (rows named ' || o.s1 || ')', n.identifier, n.fair_value, n.cost,
+               n.principal, n.rate, n.spread, n.pik_rate
+        FROM pivot_num n JOIN named_jv_rows o USING (adsh, ddate, identifier, legal_entity) JOIN core.filings f USING (adsh)
+        """
+    )
+    # R7c. A built member row, or a bare identifier row without cost ("PennantPark Senior Loan
+    #      Fund, LLC" beside its notes and equity), that repeats the schedule: an affiliate
+    #      table's issuer line, an issuer-level tag or a note's rounded figure. R7 needs the
+    #      same normalised name and the sum of ALL the issuer's rows; member names are written
+    #      differently ("Service Power Inc" for "ServicePower, Inc.", "GMPHVACLLC" for "GMP HVAC,
+    #      LLC"), notes round to $0.1m, and a filer can mislabel one tranche (PennantPark, Q4 2024:
+    #      the senior loan fund's notes under JF Holdings' name). Here the names only have to
+    #      contain one another and the amounts decide (see _is_repeat_of_schedule). Without this
+    #      both the line and the detail stay in and the R9 search drops real loans to make room
+    #      (Fidus, 2025: 12-17 issuer totals, $190-270m; Oaktree: its JV notes twice).
+    cand = con.execute(
+        """
+        WITH live AS (
+            SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, n.fair_value, n.cost, n.src, n.axis_set,
+                   -- letters and digits only, without a legal form glued to the end of a member
+                   -- name ("Glick JVLLC" for "OCSI Glick JV LLC")
+                   regexp_replace(regexp_replace(p.issuer_norm, '[^a-z0-9]', '', 'g'),
+                                  '(.{4,}?)(llc|inc|corp|ltd|llp|lp)$', '\\1') AS ckey,
+                   (n.principal IS NULL AND n.rate IS NULL AND n.spread IS NULL
+                    AND n.shares IS NULL AND n.pik_rate IS NULL) AS bare,
+                   regexp_matches(n.identifier, '(?i)\\b(inc|llc|l\\.l\\.c|corp|corporation|ltd|limited|lp|l\\.p|plc|'
+                                                'gmbh|s\\.a|sarl|co)\\b') AS legal_form
+            FROM pivot_num n JOIN parsed_idents p ON p.identifier = n.identifier
+            WHERE p.issuer_norm IS NOT NULL AND p.issuer_norm <> ''
+              AND is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+        )
+        SELECT m.adsh, m.ddate, m.identifier, m.legal_entity, m.fair_value, m.cost, m.axis_set, m.src, m.bare,
+               list(o.fair_value ORDER BY o.fair_value DESC)
+                   FILTER (WHERE o.src = 'ident' AND o.fair_value IS NOT NULL) AS fvs,
+               list(o.cost) FILTER (WHERE o.src = 'ident' AND o.cost IS NOT NULL) AS costs,
+               list(o.fair_value) FILTER (WHERE o.src = 'member_fill' AND o.fair_value IS NOT NULL) AS member_fvs
+        FROM live m JOIN live o ON o.adsh = m.adsh AND o.ddate = m.ddate AND o.identifier <> m.identifier
+             AND (o.ckey = m.ckey
+                  OR (length(o.ckey) >= 6 AND contains(m.ckey, o.ckey))
+                  OR (length(m.ckey) >= 6 AND contains(o.ckey, m.ckey))
+                  OR (length(o.ckey) >= 4 AND starts_with(m.ckey, o.ckey))
+                  OR (length(m.ckey) >= 4 AND starts_with(o.ckey, m.ckey)))
+        WHERE m.fair_value > 0
+          AND ((m.src = 'member_fill' AND m.bare) OR (m.src = 'ident' AND m.cost IS NULL))
+          -- a schedule row that is itself a bare, cost-less line proves nothing, and neither
+          -- does a category heading that happens to hold one position ("Controlled Investments,
+          -- Aviation and Consumer Transport, Common Equity/Interests" = Merx Aviation's equity)
+          AND NOT (o.src = 'ident' AND o.bare AND (o.cost IS NULL OR NOT o.legal_form))
+        GROUP BY ALL
+        """
+    ).fetchall()
+    # A cost-less line that carries par or shares (Portman Ridge's affiliate table) is a repeat
+    # only when a schedule row of the issuer has the same fair value: a loan whose cost fact the
+    # bulk data lost looks the same otherwise.
+    repeat_rows = [
+        (adsh, ddate, ident, le)
+        for adsh, ddate, ident, le, fv, cost, axis_set, src, bare, fvs, costs, member_fvs in cand
+        if (bare and _is_repeat_of_schedule(
+                fv, cost, fvs or [], costs or [], (member_fvs or []) if src == "member_fill" else [],
+                src == "member_fill" and set((axis_set or "").split(",")) <= ISSUER_LEVEL_AXES))
+        or (not bare and any(abs(x - fv) <= max(1000.0, 0.002 * fv) for x in fvs or []))
+    ]
+    # An affiliate table can split the issuer's positions differently from the schedule (FS KKR:
+    # two lines of $63.6m and $34.8m for one $98.4m loan). Lines that match nothing one by one are
+    # repeats when together they equal a schedule row, all of them or a few of them.
+    matched = set(repeat_rows)
+    unmatched: dict[tuple, list[tuple[str, float]]] = {}
+    for adsh, ddate, ident, le, fv, _cost, _axis_set, src, bare, fvs, _costs, _member_fvs in cand:
+        if src == "ident" and bare and fvs and (adsh, ddate, ident, le) not in matched:
+            unmatched.setdefault((adsh, ddate, le, tuple(fvs)), []).append((ident, fv))
+    for (adsh, ddate, le, fvs), lines in unmatched.items():
+        if len(lines) >= 2 and _is_repeat_of_schedule(sum(fv for _, fv in lines), None, list(fvs), [], [], False):
+            repeat_rows.extend((adsh, ddate, ident, le) for ident, _ in lines)
+    con.register(
+        "repeat_rows",
+        pl.DataFrame(repeat_rows, schema={"adsh": pl.Utf8, "ddate": pl.Date, "identifier": pl.Utf8,
+                                          "legal_entity": pl.Utf8}, orient="row"),
+    )
+    con.execute("INSERT INTO excluded SELECT adsh, ddate, identifier, legal_entity, 'issuer_sum' FROM repeat_rows")
     # R7b. "Total <issuer>" rows written beside the issuer's tranches, in filings where the
     #      tranches carry the same heading ("... Finance and Insurance Total Empower Financial"
     #      next to "... Finance and Insurance Empower Financial Type of Investment ..."). Unlike
@@ -1143,6 +1964,43 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
              AND ch.legal_entity = t.legal_entity AND ch.identifier = t.identifier
         WHERE t.fair_value IS NOT NULL AND ch.child_fv IS NOT NULL
           AND abs(t.fair_value - ch.child_fv) <= 0.01 * greatest(abs(t.fair_value), 1)
+          AND (t.cost IS NULL OR ch.n_child_cost = 0
+               OR abs(t.cost - ch.child_cost) <= 0.01 * greatest(abs(t.cost), 1))
+        """
+    )
+    #      The total line often drops the heading its tranches carry, or punctuates it another
+    #      way ("Total Petal Card, Inc." beside "Portfolio Company ? Finance and Insurance Petal
+    #      Card, Inc. Type of Investment ..."; Hercules: "..., and Total Veem, Inc."). Then the
+    #      tranches are the rows that contain what follows "Total". A company called "Total
+    #      Safety" or "Total Expert" has no other rows containing the rest of its line, and its
+    #      amounts would not equal their sum.
+    con.execute(
+        """
+        INSERT INTO excluded
+        WITH live AS (
+            SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, n.fair_value, n.cost
+            FROM pivot_num n WHERE is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+        ),
+        tot AS (
+            SELECT *, trim(regexp_extract(identifier, '(?i)^(?:.*[\\s,|(-])?total[\\s:,|)-]+(.+)$', 1)) AS tail
+            FROM live WHERE has_total_token(identifier)
+        ),
+        ch AS (
+            SELECT t.adsh, t.ddate, t.legal_entity, t.identifier,
+                   sum(c.fair_value) AS child_fv, sum(c.cost) AS child_cost, count(*) AS n_child,
+                   count(c.cost) AS n_child_cost
+            FROM tot t JOIN live c ON c.adsh = t.adsh AND c.ddate = t.ddate
+                 AND c.legal_entity = t.legal_entity AND c.identifier <> t.identifier
+                 AND NOT has_total_token(c.identifier)
+                 AND contains(lower(c.identifier), lower(t.tail))
+            WHERE length(t.tail) >= 5
+            GROUP BY 1, 2, 3, 4
+        )
+        SELECT t.adsh, t.ddate, t.identifier, t.legal_entity, 'issuer_total_row'
+        FROM tot t JOIN ch ON ch.adsh = t.adsh AND ch.ddate = t.ddate
+             AND ch.legal_entity = t.legal_entity AND ch.identifier = t.identifier
+        WHERE t.fair_value > 0 AND ch.child_fv IS NOT NULL
+          AND abs(t.fair_value - ch.child_fv) <= 0.01 * t.fair_value
           AND (t.cost IS NULL OR ch.n_child_cost = 0
                OR abs(t.cost - ch.child_cost) <= 0.01 * greatest(abs(t.cost), 1))
         """
@@ -1210,6 +2068,58 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         GROUP BY 1, 2, 3, 4 HAVING count(*) >= 2
         """
     )
+    # R8c. A heading whose amounts equal the sum of ALL live rows under it. R8 compares with the
+    #      leaves only, which misses a heading over tranches that are themselves prefixes of
+    #      other tranches (Kayne Anderson BDC, 2025: "Trading companies & distributors" over
+    #      "...-First lien senior secured loan" and "...-First lien senior secured loan - One";
+    #      the heading carries principal too, so R8b does not see it either). Left in, the R9
+    #      search drops whole industries of real loans to make room. Repeated, so that a heading
+    #      over headings matches once the lower level is gone.
+    #      The filer sometimes leaves the separator out ("Trading companies & distributorsDusk
+    #      Acquisition ..."), so a capital straight after the heading counts as a boundary here.
+    #      A heading without digits and without rate, spread or shares only has to be within 10%
+    #      of the rows under it: the bulk data loses single facts (one Food products loan of
+    #      $12m has no fair value in Q3 2025), which is the detail's gap, not the heading's.
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP MACRO is_child_loose(c, p) AS
+            c <> p AND length(c) > length(p) AND starts_with(lower(c), lower(p))
+            AND (substr(c, length(p) + 1, 1) IN (' ', '-', ',', '|', ':', ';', '(')
+                 OR (regexp_matches(substr(c, length(p) + 1, 1), '[A-Z]')
+                     AND regexp_matches(substr(p, length(p), 1), '[a-z]')))
+        """
+    )
+    for _ in range(3):
+        n_before = con.execute("SELECT count(*) FROM excluded").fetchone()[0]
+        con.execute(
+            """
+            INSERT INTO excluded
+            WITH live AS (
+                SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, n.fair_value, n.cost,
+                       split_part(n.identifier, ' ', 1) AS w1,
+                       (n.rate IS NULL AND n.spread IS NULL AND n.shares IS NULL AND n.pik_rate IS NULL
+                        AND NOT regexp_matches(n.identifier, '[0-9]') AND length(n.identifier) < 80) AS plain
+                FROM pivot_num n WHERE is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
+            ),
+            agg AS (
+                SELECT p.adsh, p.ddate, p.legal_entity, p.identifier,
+                       sum(c.fair_value) AS sub_fv, sum(c.cost) AS sub_cost,
+                       count(*) AS n_sub, count(c.cost) AS n_sub_cost
+                FROM live p JOIN live c ON c.adsh = p.adsh AND c.ddate = p.ddate
+                     AND c.legal_entity = p.legal_entity AND c.w1 = p.w1
+                     AND is_child_loose(c.identifier, p.identifier)
+                GROUP BY 1, 2, 3, 4
+            )
+            SELECT p.adsh, p.ddate, p.identifier, p.legal_entity, 'heading_subtotal'
+            FROM live p JOIN agg a USING (adsh, ddate, legal_entity, identifier)
+            WHERE p.fair_value > 0 AND a.n_sub >= 3
+              AND ((abs(p.fair_value - a.sub_fv) <= 0.002 * p.fair_value
+                    AND (p.cost IS NULL OR a.n_sub_cost = 0 OR abs(p.cost - a.sub_cost) <= 0.002 * abs(p.cost)))
+                   OR (p.plain AND a.sub_fv BETWEEN 0.9 * p.fair_value AND 1.1 * p.fair_value))
+            """
+        )
+        if con.execute("SELECT count(*) FROM excluded").fetchone()[0] == n_before:
+            break
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE custom_tag_rows AS
@@ -1238,7 +2148,7 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         WITH live AS (
             SELECT n.adsh, n.ddate, n.identifier, n.legal_entity, n.fair_value, n.principal, n.shares,
                    n.cost, n.rate, n.spread, n.pik_rate, n.sig AS words3, p.issuer_norm,
-                   n.src, n.axis_set,
+                   n.src, n.axis_set, coalesce(p.is_debt_text, FALSE) AS is_debt_type,
                    -- note tables listing portfolio companies per industry ("83bar, Akoya, Analogic, ...")
                    (p.instrument_type = 'unknown'
                     AND length(n.identifier) - length(replace(n.identifier, ',', '')) >= 4) AS is_name_list,
@@ -1252,8 +2162,21 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                    fa.footnote_text IS NOT NULL AS has_footnote,
                    position('%' IN n.identifier) > 0 AS has_pct,
                    regexp_matches(n.identifier, '(?i)(money market|treasury bill|t-bill|cash equivalent|'
-                                                'u\\.?s\\.? treasury|government (money market|fund|portfolio)|'
-                                                'liquidity fund|institutional (cash|liquid))') AS is_cash_equiv,
+                                                'u\\.?s\\.? treasury|government (money market|fund|portfolio|obligations)|'
+                                                'treasury (obligations|portfolio|fund|money)|'
+                                                'liquidity fund|institutional (cash|liquid)|cash management|'
+                                                '^\\s*(other )?cash($|[^a-z]))') AS is_cash_equiv,
+                   -- "Merx Aviation Finance, LLC Common Equity - Membership Interests": a company
+                   -- and then an instrument. Such a row is a holding even without digits, shares
+                   -- or a rate (MidCap's largest equity position went out with 82 headings).
+                   -- Legal forms only: "Portfolio Company Debt Securities" is a heading.
+                   regexp_matches(n.identifier, '(?i)\\b(inc|llc|l\\.l\\.c|corp|corporation|ltd|limited|lp|l\\.p|plc|gmbh|'
+                                                's\\.a|sarl)\\b.*\\b(common|preferred|equity|'
+                                                'membership|units?|interests?|warrants?|stock|shares|loan|revolver|'
+                                                'notes?|lien|debt|bonds?|joint venture|partnership|certificates?|'
+                                                'securities)') AS is_named_instrument,
+                   regexp_matches(n.identifier, '(?i)\\b(inc|llc|l\\.l\\.c|corp|corporation|ltd|limited|lp|l\\.p|plc|gmbh|'
+                                                's\\.a|sarl|holdings?|company|partners|trust|fund)\\b') AS has_corp,
                    position('|' IN n.identifier) > 0 AS piped,
                    trim(split_part(n.identifier, '|', 1)) AS seg1,
                    split_part(n.identifier, ' ', 1) AS w1,
@@ -1264,16 +2187,26 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                  AND fa.identifier = n.identifier AND fa.legal_entity = n.legal_entity
             WHERE is_live(n.adsh, n.ddate, n.identifier, n.legal_entity)
         ),
+        -- rows that only add a number to the identifier are the row's sibling tranches
+        -- ("... Maturity 11/01/28" beside "... Maturity 11/01/28 Two" and "... Three": Goldman
+        -- Sachs BDC, Q1 2023, five loans of $16-22m), not rows under a heading
         parents AS (
-            SELECT p.adsh, p.ddate, p.legal_entity, p.identifier, count(*) AS n_child
+            SELECT p.adsh, p.ddate, p.legal_entity, p.identifier,
+                   count(*) FILTER (WHERE NOT regexp_matches(
+                       substr(c.identifier, length(p.identifier) + 1),
+                       '(?i)^[\\s,|(-]*(one|two|three|four|five|six|seven|eight|nine|ten|[0-9]{1,2}|i{1,3}|iv|v)[\\s)]*$'
+                   )) AS n_child
             FROM live p JOIN live c ON c.adsh = p.adsh AND c.ddate = p.ddate
                  AND c.legal_entity = p.legal_entity AND c.w1 = p.w1
                  AND is_child(c.identifier, p.identifier)
             GROUP BY 1, 2, 3, 4
         )
         SELECT l.*, t.total_fv, t.assets,
-               coalesce(pa.n_child, 0) >= 2 AS is_heading,
-               coalesce(pa.n_child, 0) = 1 AS is_heading1,
+               -- a prefix of other rows that carries a spread is a tranche whose siblings are
+               -- numbered ("Caldic BV, Retail" beside "Caldic BV, Retail 1"), not a heading. A
+               -- rate proves nothing: Trinity tags a heading's share of the portfolio as one
+               (coalesce(pa.n_child, 0) >= 2 AND l.spread IS NULL) AS is_heading,
+               (coalesce(pa.n_child, 0) = 1 AND l.spread IS NULL) AS is_heading1,
                has_total_token(l.identifier) AS is_total_token,
                lower(trim(l.identifier)) IN (SELECT industry_lc FROM industry_vocab) AS is_industry_name,
                (l.bare AND t.total_fv > 0
@@ -1282,12 +2215,16 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                (l.bare AND regexp_matches(l.identifier, '\\d(\\.\\d+)?\\s?%\\s*$')) AS is_pct_heading,
                -- category rows: no digits at all and no instrument-level facts other than
                -- principal ("First Lien - Secured Debt", "Household Durables First and Second Lien Debt")
-               (NOT regexp_matches(l.identifier, '[0-9]') AND length(l.identifier) < 120
-                AND l.rate IS NULL AND l.spread IS NULL AND l.shares IS NULL AND l.pik_rate IS NULL)
+               -- (a filer that tags the principal of debt as "shares" does so on its category
+               -- rows too: Star Mountain)
+               (NOT regexp_matches(l.identifier, '[0-9]')
+                AND (length(l.identifier) < 120 OR (NOT l.has_corp AND length(l.identifier) < 200))
+                AND l.rate IS NULL AND l.spread IS NULL AND l.pik_rate IS NULL
+                AND (l.shares IS NULL OR l.is_debt_type) AND NOT l.is_named_instrument)
                    AS is_nodigit,
                -- rows with no instrument-level facts at all (industry / category headings
                -- placed mid-hierarchy: "Non-control investments - 256.5% - Healthcare Services")
-               (l.bare AND length(l.identifier) < 120) AS is_bare
+               (l.bare AND length(l.identifier) < 120 AND NOT l.is_named_instrument) AS is_bare
         FROM live l
         LEFT JOIN filing_totals t ON t.adsh = l.adsh AND t.ddate = l.ddate
         LEFT JOIN parents pa ON pa.adsh = l.adsh AND pa.ddate = l.ddate
@@ -1329,23 +2266,47 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         dominant AS (
             SELECT adsh, ddate, arg_max(seg1, n_seg) AS dom_seg, max(n_seg) AS dom_n FROM seg GROUP BY 1, 2
         )
-        SELECT l.adsh, l.ddate, l.identifier, l.legal_entity, l.fair_value, l.total_fv,
+        SELECT l.adsh, l.ddate, l.identifier, l.legal_entity, l.fair_value, l.total_fv, l.words3,
+               l.issuer_norm,
                coalesce(
                    CASE WHEN l.is_filing_total THEN 'filing_total'
                         WHEN l.src = 'member_fill' THEN 'member_fill:' || l.axis_set
                         WHEN l.src = 'member' THEN 'axes:' || l.axis_set
+                        -- treasury bills are investments for the filers that hold them (PennantPark,
+                        -- SuRo); money-market funds and cash usually are not
+                        WHEN l.is_cash_equiv AND regexp_matches(l.identifier, '(?i)(treasury bill|t-bill|u\\.?s\\.? treasury|u\\.?s\\.? government securit)')
+                             AND NOT regexp_matches(l.identifier, '(?i)(money market|fund)') THEN 'treasury'
                         WHEN l.is_cash_equiv THEN 'cash_equiv'
                         WHEN l.is_name_list THEN 'name_list'
-                        WHEN l.cost IS NULL AND l.fair_value > 0 AND st.cost_share >= 0.8 THEN 'no_cost'
+                        -- a line with a fair value and nothing else in a filing whose rows carry
+                        -- cost: an affiliate-table line, a typo'd heading
+                        WHEN l.cost IS NULL AND l.fair_value > 0 AND st.cost_share >= 0.8 AND l.bare THEN 'no_cost'
                         WHEN st.n_amt_dupe >= 5 AND st.n_amt_dupe >= 0.1 * st.n AND l.amt_rn > 1 THEN 'amount_dupe'
                         WHEN l.is_heading THEN 'heading'
                         WHEN l.is_heading1 THEN 'heading1'
-                        WHEN l.is_total_token THEN 'total_token'
+                        -- "Total Vision LLC ... Interest Rate 10.92% ... Maturity 07/15/26" is a
+                        -- loan to a company called Total Vision: par and a rate, which no total has
+                        WHEN l.is_total_token
+                             AND NOT (l.principal IS NOT NULL AND (l.rate IS NOT NULL OR l.spread IS NOT NULL))
+                             THEN 'total_token'
                         WHEN l.is_industry_name THEN 'industry_name'
                         WHEN l.is_pct_heading THEN 'pct_heading'
                         WHEN l.is_nodigit THEN 'nodigit'
                         WHEN l.is_bare THEN 'bare'
-                        WHEN l.cost IS NULL AND l.fair_value > 0 AND st.cost_share >= 0.8 THEN 'no_cost'
+                        -- cost missing on a row with par, shares or a rate: usually a fact the bulk
+                        -- data lost (Sixth Street, 2023: a $50m loan), sometimes a note table that
+                        -- prints par and fair value only. Regular rows, so kept unless nothing else fits
+                        WHEN l.cost IS NULL AND l.fair_value > 0 AND st.cost_share >= 0.8 THEN 'no_cost_inst'
+                        -- the groups below mean "written in another shape, so probably a note
+                        -- schedule"; a row measured against the BDC's own net assets is not one.
+                        -- Subtotals are on the BDC's base as well (Star Mountain's carry "shares"),
+                        -- so the row must also look like an instrument: a rate, a spread or a digit
+                        WHEN jh.identifier IS NOT NULL
+                             AND ((st.fn_share >= 0.5 AND NOT l.has_footnote) OR (st.piped_share >= 0.6 AND NOT l.piped))
+                             THEN 'jv_known'
+                        WHEN ob.identifier IS NOT NULL
+                             AND (l.rate IS NOT NULL OR l.spread IS NOT NULL OR regexp_matches(l.identifier, '[0-9]'))
+                             THEN NULL
                         WHEN st.piped_share >= 0.6 AND NOT l.piped THEN 'unpiped'
                         WHEN st.ps_share >= 0.75 AND l.principal IS NULL AND l.shares IS NULL THEN 'no_principal_or_shares'
                         WHEN st.fn_share >= 0.5 AND NOT l.has_footnote THEN 'no_footnote'
@@ -1365,28 +2326,150 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         LEFT JOIN w3 w ON w.adsh = l.adsh AND w.ddate = l.ddate AND w.words3 = l.words3
         LEFT JOIN w3dom wd ON wd.adsh = l.adsh AND wd.ddate = l.ddate
         LEFT JOIN ct1 c1 ON c1.adsh = l.adsh AND c1.ddate = l.ddate AND c1.identifier = l.identifier
+        LEFT JOIN own_base_rows ob ON ob.adsh = l.adsh AND ob.ddate = l.ddate AND ob.identifier = l.identifier
+        LEFT JOIN jv_core_hits jh ON jh.adsh = l.adsh AND jh.ddate = l.ddate AND jh.identifier = l.identifier
+             AND jh.legal_entity = l.legal_entity
         WHERE st.n >= 5 AND l.total_fv > 0
         """
     )
-    groups = con.execute(
-        """
+    groups_sql = """
         SELECT adsh, ddate, sig, sum(fair_value) AS fv, count(*) AS n, any_value(total_fv) AS total_fv
         FROM r9_tagged GROUP BY 1, 2, 3
+    """
+    groups = con.execute(groups_sql).pl()
+    repeats = {
+        (adsh, ddate): fv
+        for adsh, ddate, fv in con.execute(
+            """
+            SELECT adsh, ddate, sum(fv) FROM (
+                SELECT r.adsh, r.ddate, n.fair_value AS fv
+                FROM repeat_rows r JOIN pivot_num n USING (adsh, ddate, identifier, legal_entity)
+                UNION ALL SELECT adsh, ddate, fv FROM jv_taken
+            ) GROUP BY 1, 2
+            """
+        ).fetchall()
+    }
+    drops = _choose_cluster_drops(groups, repeats)
+    # A cash line or a no-cost line that carries the heading of a note schedule the search just
+    # dropped belongs to that schedule: PennantPark writes "Related Party PSLF ..." before its
+    # loan fund's loans, and also before that fund's cash lines and members' equity, which
+    # otherwise sit in the cash and no-cost groups of PennantPark's own schedule. Move those rows
+    # to the schedule's group and search again. Where the schedule is then no longer dropped the
+    # move made things worse (Morgan Stanley Direct Lending: the heading is the BDC's own), and
+    # the filing-period goes back to its first grouping.
+    con.register("first_drops_df", drops)
+    con.execute("CREATE OR REPLACE TEMP TABLE first_drops AS SELECT * FROM first_drops_df")
+    con.execute("ALTER TABLE r9_tagged ADD COLUMN sig0 VARCHAR")
+    con.execute("UPDATE r9_tagged SET sig0 = sig")
+    moved = con.execute(
         """
-    ).pl()
-    drops = _choose_cluster_drops(groups)
+        UPDATE r9_tagged AS t SET sig = d.sig
+        FROM first_drops d
+        WHERE d.adsh = t.adsh AND d.ddate = t.ddate AND d.sig = 'words:' || t.words3
+          AND t.sig IN ('cash_equiv', 'treasury', 'no_cost', 'no_cost_inst')
+        RETURNING t.adsh, t.ddate, t.sig
+        """
+    ).fetchall()
+    if moved:
+        groups = con.execute(groups_sql).pl()
+        drops = _choose_cluster_drops(groups, repeats)
+        still = set(drops.iter_rows())
+        undo = sorted({(a, d) for a, d, sig in moved if (a, d, sig) not in still})
+        if undo:
+            con.register("undo_df", pl.DataFrame(undo, schema={"adsh": pl.Utf8, "ddate": pl.Date}, orient="row"))
+            con.execute("UPDATE r9_tagged SET sig = sig0 WHERE (adsh, ddate) IN (SELECT (adsh, ddate) FROM undo_df)")
+            groups = con.execute(groups_sql).pl()
+            drops = _choose_cluster_drops(groups, repeats)
+    # Rows of a dropped note schedule that sit outside its group. WhiteHorse's joint venture
+    # holds Smalto, Meta Buyer and Cennox; three of its loans to them carry neither par nor the
+    # venture's own tags and land among WhiteHorse's rows ($13m in Q2 2026, $9m in Q4 2025), and
+    # PennantPark's loan fund leaves two or three such rows a quarter. A row that lacks a fact
+    # the BDC's rows carry (par, cost, a footnote, the common tags), whose issuer appears in the
+    # dropped schedule and in none of the BDC's regular rows, moves to the schedule and the
+    # search runs again. The move stays only where the detail was off by more than 0.5% and
+    # then lands within 0.15% of the reported total, or where the rows are worth next to nothing
+    # (marks on the venture's undrawn revolvers). A BDC's own equity beside its loan fund's loan
+    # to the same company is common (PennantPark: 25 such rows), so closer is not enough.
+    con.register("cur_drops_df", drops)
+    con.execute("CREATE OR REPLACE TEMP TABLE cur_drops AS SELECT * FROM cur_drops_df")
+    con.execute("ALTER TABLE r9_tagged ADD COLUMN sig1 VARCHAR")
+    con.execute("UPDATE r9_tagged SET sig1 = sig")
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE sched_issuers AS
+        SELECT t.adsh, t.ddate, t.issuer_norm, min(t.sig) AS sig
+        FROM r9_tagged t JOIN cur_drops d ON d.adsh = t.adsh AND d.ddate = t.ddate AND d.sig = t.sig
+        WHERE t.issuer_norm <> ''
+          AND (t.sig IN ('unpiped', 'no_principal_or_shares', 'no_footnote', 'jv_known')
+               OR regexp_matches(t.sig, '^(words|shape|section|custom):'))
+        GROUP BY 1, 2, 3 HAVING count(DISTINCT t.sig) = 1;
+        CREATE OR REPLACE TEMP TABLE own_issuers AS
+        SELECT DISTINCT adsh, ddate, issuer_norm FROM r9_tagged WHERE sig = '__keep__'
+        """
+    )
+    strays = con.execute(
+        """
+        UPDATE r9_tagged AS t SET sig = s.sig
+        FROM sched_issuers s
+        WHERE s.adsh = t.adsh AND s.ddate = t.ddate AND s.issuer_norm = t.issuer_norm
+          AND t.sig <> s.sig
+          AND (t.sig IN ('no_principal_or_shares', 'no_cost', 'no_cost_inst', 'no_footnote') OR t.sig LIKE 'custom:%')
+          AND NOT EXISTS (SELECT 1 FROM cur_drops d WHERE d.adsh = t.adsh AND d.ddate = t.ddate AND d.sig = t.sig)
+          AND NOT EXISTS (SELECT 1 FROM own_issuers o WHERE o.adsh = t.adsh AND o.ddate = t.ddate
+                            AND o.issuer_norm = t.issuer_norm)
+        RETURNING t.adsh, t.ddate, t.fair_value, t.total_fv
+        """
+    ).fetchall()
+    if strays:
+        before = _kept_errors(groups, drops)
+        groups2 = con.execute(groups_sql).pl()
+        drops2 = _choose_cluster_drops(groups2, repeats)
+        after = _kept_errors(groups2, drops2)
+        moved_fv: dict[tuple, float] = {}
+        totals: dict[tuple, float] = {}
+        for a, d, fv, tot in strays:
+            moved_fv[(a, d)] = moved_fv.get((a, d), 0.0) + abs(fv or 0.0)
+            totals[(a, d)] = float(tot)
+        undo = sorted(
+            k for k, tot in totals.items()
+            if not ((before.get(k, 0.0) > 0.005 * tot and after.get(k, 0.0) <= 0.0015 * tot)
+                    or (moved_fv[k] <= 0.0005 * tot and after.get(k, 0.0) <= before.get(k, 0.0)))
+        )
+        if undo:
+            con.register("undo2_df", pl.DataFrame(undo, schema={"adsh": pl.Utf8, "ddate": pl.Date}, orient="row"))
+            con.execute("UPDATE r9_tagged SET sig = sig1 WHERE (adsh, ddate) IN (SELECT (adsh, ddate) FROM undo2_df)")
+            groups2 = con.execute(groups_sql).pl()
+            drops2 = _choose_cluster_drops(groups2, repeats)
+        groups, drops = groups2, drops2
     if not drops.is_empty():
         drops = drops.filter(pl.col("sig") != "__keep__")
     con.register("cluster_drops", drops)
     con.register("r9_groups", groups)
+    con.register(
+        "r9_taken",
+        pl.DataFrame([(a, d, v) for (a, d), v in repeats.items()],
+                     schema={"adsh": pl.Utf8, "ddate": pl.Date, "taken": pl.Float64}, orient="row"),
+    )
     # kept for debugging: every candidate group per filing and whether it was dropped
     con.execute(
         """
         CREATE OR REPLACE TABLE core.holdings_clusters AS
         SELECT f.cik, g.ddate AS period_end, g.adsh, g.sig, g.fv, g.n, g.total_fv,
-               d.sig IS NOT NULL AS dropped
+               d.sig IS NOT NULL AS dropped, coalesce(t.taken, 0) AS taken
         FROM r9_groups g JOIN core.filings f USING (adsh)
         LEFT JOIN cluster_drops d ON d.adsh = g.adsh AND d.ddate = g.ddate AND d.sig = g.sig
+        LEFT JOIN r9_taken t ON t.adsh = g.adsh AND t.ddate = g.ddate
+        """
+    )
+    con.execute(
+        """
+        CREATE OR REPLACE TABLE core.holdings_cluster_rows AS
+        SELECT f.cik, t.ddate AS period_end, t.adsh, t.identifier, t.sig, t.fair_value,
+               l.cost, l.principal, l.shares, l.rate, l.spread
+        FROM r9_tagged t JOIN core.filings f USING (adsh)
+        JOIN r9_live l ON l.adsh = t.adsh AND l.ddate = t.ddate AND l.identifier = t.identifier
+             AND l.legal_entity = t.legal_entity
+        WHERE t.sig <> '__keep__'
         """
     )
     con.execute(
@@ -1394,9 +2477,10 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         INSERT INTO excluded
         SELECT l.adsh, l.ddate, l.identifier, l.legal_entity,
                CASE WHEN c.sig IN ('filing_total', 'heading', 'heading1', 'total_token', 'industry_name',
-                                   'pct_heading', 'nodigit', 'bare', 'cash_equiv', 'no_footnote', 'no_cost',
+                                   'pct_heading', 'nodigit', 'bare', 'cash_equiv', 'treasury', 'no_footnote', 'no_cost',
                                    'amount_dupe', 'name_list')
                     THEN c.sig
+                    WHEN c.sig = 'no_cost_inst' THEN 'no_cost'
                     WHEN c.sig LIKE 'axes:%' OR c.sig LIKE 'member_fill:%' THEN 'member_category'
                     ELSE 'note_schedule' END
         FROM r9_tagged l JOIN cluster_drops c ON c.adsh = l.adsh AND c.ddate = l.ddate AND c.sig = l.sig
@@ -1424,14 +2508,16 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         WITH counts AS (
             SELECT adsh, ddate, count(*) AS n_holdings,
                    sum(fair_value) AS sum_fv,
-                   avg((src = 'member')::INT) AS member_share
+                   avg((src = 'member')::INT) AS member_share,
+                   avg((cost IS NOT NULL)::INT) AS cost_share
             FROM pivot_num n
             WHERE NOT EXISTS (SELECT 1 FROM excluded e WHERE e.adsh = n.adsh AND e.ddate = n.ddate
                               AND e.identifier = n.identifier AND e.legal_entity = n.legal_entity)
             GROUP BY adsh, ddate
         ),
         own AS (
-            SELECT c.adsh, c.n_holdings AS own_n FROM counts c JOIN core.filings f USING (adsh)
+            SELECT c.adsh, c.n_holdings AS own_n, c.cost_share AS own_cost_share
+            FROM counts c JOIN core.filings f USING (adsh)
             WHERE f.period = c.ddate
         ),
         bdc_n AS (
@@ -1459,7 +2545,13 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                                        AND NOT (c.member_share >= 0.5 AND t.total_fv > 0 AND c.sum_fv < 0.5 * t.total_fv))
                    OR (f.period <> c.ddate
                        AND (coalesce(greatest(o.own_n, b.bdc_max_n), o.own_n, b.bdc_max_n) IS NULL
-                            OR c.n_holdings >= 0.25 * coalesce(greatest(o.own_n, b.bdc_max_n), o.own_n, b.bdc_max_n))))
+                            OR c.n_holdings >= 0.25 * coalesce(greatest(o.own_n, b.bdc_max_n), o.own_n, b.bdc_max_n))
+                       -- fair values without cost at a prior date, in a filing whose own schedule
+                       -- carries cost: the roll-forward of control and affiliate investments
+                       -- (Main Street's 10-Q for June 2023 has 191 such lines for June 2022, half
+                       -- its portfolio), unless they add up to that date's reported total
+                       AND NOT (c.cost_share < 0.2 AND o.own_cost_share >= 0.8
+                                AND NOT coalesce(t.total_fv > 0 AND abs(c.sum_fv / t.total_fv - 1) <= 0.05, FALSE))))
         )
         SELECT * FROM ranked WHERE rn = 1
         """
@@ -1493,6 +2585,12 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                    WHEN p.instrument_type <> 'unknown' THEN p.instrument_type
                    WHEN mt.m_type IS NOT NULL THEN mt.m_type
                    WHEN me.m_type IS NOT NULL THEN me.m_type
+                   -- nothing says what the row is and it is worth 30% more than it cost, with no
+                   -- rate and no maturity: shares whose count sits in the par column (Saratoga's
+                   -- member rows of 2022-24, FS KKR's Sorenson equity), not a loan
+                   WHEN n.rate IS NULL AND n.spread IS NULL AND n.floor_rate IS NULL AND n.pik_rate IS NULL
+                        AND coalesce(t.maturity_raw, t.maturity_my_raw, t.maturity2_raw, p.maturity_text) IS NULL
+                        AND n.cost > 0 AND n.fair_value > 1.3 * n.cost THEN 'equity_other'
                    WHEN n.principal IS NOT NULL OR n.rate IS NOT NULL OR n.spread IS NOT NULL
                         OR n.floor_rate IS NOT NULL OR n.pik_rate IS NOT NULL THEN 'debt_other'
                    WHEN n.shares IS NOT NULL THEN 'equity_other'
@@ -1500,12 +2598,24 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
                END AS instrument_type,
                p.instrument_subtype,
                CASE
-                   WHEN p.instrument_type IN ('first_lien','second_lien','subordinated','structured') THEN TRUE
+                   WHEN p.instrument_type IN ('first_lien','second_lien','subordinated') THEN TRUE
+                   -- "Structured Finance" in an industry list beside a share count is common stock
+                   WHEN p.instrument_type = 'structured'
+                       THEN NOT (n.shares IS NOT NULL AND n.principal IS NULL AND n.rate IS NULL AND n.spread IS NULL)
+                   -- an interest in a joint venture or fund is a loan only when it reads like one:
+                   -- par, a rate and a maturity (a note issued by the vehicle)
+                   WHEN coalesce(nullif(p.instrument_type, 'unknown'), mt.m_type, me.m_type) = 'fund'
+                       THEN coalesce(n.principal > 0 AND (n.rate IS NOT NULL OR n.spread IS NOT NULL)
+                                     AND coalesce(t.maturity_raw, t.maturity_my_raw, t.maturity2_raw, p.maturity_text) IS NOT NULL,
+                                     FALSE)
                    WHEN p.instrument_type IN ('equity','equity_other','unknown') AND n.principal > 0
                         AND (n.rate IS NOT NULL OR n.spread IS NOT NULL) THEN TRUE
                    WHEN p.instrument_type IN ('equity','preferred','warrant') THEN FALSE
                    WHEN mt.m_is_debt IS NOT NULL THEN mt.m_is_debt
                    WHEN me.m_is_debt IS NOT NULL THEN me.m_is_debt
+                   WHEN n.rate IS NULL AND n.spread IS NULL AND n.floor_rate IS NULL AND n.pik_rate IS NULL
+                        AND coalesce(t.maturity_raw, t.maturity_my_raw, t.maturity2_raw, p.maturity_text) IS NULL
+                        AND n.cost > 0 AND n.fair_value > 1.3 * n.cost THEN FALSE
                    WHEN n.principal IS NOT NULL OR n.rate IS NOT NULL OR n.spread IS NOT NULL
                         OR n.floor_rate IS NOT NULL OR n.pik_rate IS NOT NULL THEN TRUE
                    WHEN n.shares IS NOT NULL THEN FALSE
@@ -1590,12 +2700,9 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         CREATE TABLE IF NOT EXISTS ref.reconciliation_overrides (cik BIGINT, note VARCHAR)
         """
     )
+    # (none at present: FS KKR used to need one; its detail now reconciles to the gross total,
+    # see _build_filing_totals)
     con.execute("DELETE FROM ref.reconciliation_overrides")
-    con.executemany(
-        "INSERT INTO ref.reconciliation_overrides VALUES (?, ?)",
-        [(1422183, "FSK: reported total investments is net of three netting lines; line items "
-                   "verified against the 10-Q (610 of 610 match)")],
-    )
     # 5. reconciliation vs undimensioned total fair value in the same filing
     con.execute(
         """
@@ -1642,10 +2749,34 @@ def build_holdings(con: duckdb.DuckDBPyConnection) -> str:
         LEFT JOIN ref.reconciliation_overrides o ON o.cik = d.cik
         """
     )
+    # 6. A schedule row with cost and no fair value fact: the cell is a dash. When the detail
+    #    already adds up to the reported total the dash is a zero - a position written down to
+    #    nothing (Fidus's Virtex second lien, Portman Ridge's Qualtek, Trinity's dead warrants) -
+    #    and the row gets fair value 0, mark 0. When the detail is short by about the cost of
+    #    those rows the fact is missing from the data set (Runway's $20m Rho loan in Q2 2026,
+    #    whose sister loan is marked above cost): the row stays without a mark.
+    con.execute(
+        """
+        UPDATE core.holdings AS h
+        SET fair_value = 0, mark = 0, fv_to_principal = CASE WHEN h.principal > 0 THEN 0 END
+        FROM (
+            SELECT r.cik, r.period_end
+            FROM core.reconciliation r
+            JOIN (SELECT cik, period_end, sum(cost) FILTER (WHERE fair_value IS NULL AND cost > 0) AS dash_cost,
+                         sum(cost) AS all_cost
+                  FROM core.holdings GROUP BY 1, 2) x USING (cik, period_end)
+            WHERE r.total_fv > 0 AND r.coverage BETWEEN 0.97 AND 1.03
+              AND x.dash_cost <= 0.15 * x.all_cost
+              AND r.total_fv - r.detail_fv < 0.25 * x.dash_cost
+        ) z
+        WHERE h.cik = z.cik AND h.period_end = z.period_end AND h.fair_value IS NULL AND h.cost > 0
+        """
+    )
     for t in ("facts_num", "facts_txt", "pivot_num", "pivot_txt", "footnotes", "footnote_agg",
               "excluded", "pivot_all", "filing_totals", "total_candidates", "unit_suspects", "unit_fixes",
               "r9_live", "r9_tagged", "member_ctx", "member_leaf", "member_ident", "facts_member",
-              "custom_tag_rows", "fx_fv", "par_scale", "ix_override"):
+              "custom_tag_rows", "fx_fv", "par_scale", "ix_override", "jv_taken", "first_drops", "own_base_rows",
+              "named_jv_rows", "jv_core_hits"):
         con.execute(f"DROP TABLE IF EXISTS {t}")
 
     n, nf, np_ = con.execute(
