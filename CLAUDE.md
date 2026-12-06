@@ -188,13 +188,15 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   `signals.lv_public_funds` is the public-day variant summed per lender (other managers' marks of the quarter before,
   the lender's record to its previous period, fit on outcomes observed before the quarter): use it, never
   `lv_predictions`, for anything traded on a filing day.
-- Loan clean-up (`transform/loan_enrich.py`, `soi build clean`), all additive: `core.borrower_map` (issuer_norm ->
-  borrower_id; names joined when they are the same words, a dba / f/k/a alias, a rename inside one lender confirmed by
-  a second lender, a shared word or the same terms, or a prefix held on the same terms; heading leftovers never join),
+- Loan clean-up (`transform/loan_enrich.py`, `soi build clean`), all additive: `core.borrower_names` ((issuer_norm,
+  issuer_name) -> name key -> borrower_id: what the view joins on) and `core.borrower_map` (name key -> borrower_id and
+  the rule that joined it; names joined when they are the same words, one of the companies a multi-company line lists,
+  a dba / f/k/a alias, a rename inside one lender confirmed by a second lender, a shared word or the same terms, or a
+  prefix held on the same terms; heading leftovers never join),
   `core.borrower_industry` (the industry lenders write in the description, one sector per borrower, shared by all its
   lenders), `core.loan_seniority` (description, else another manager's label at the same margin, else assumed first
   lien where the fund's own totals by type are 90%+ first lien: Blackstone, HPS), `core.loan_flags_clean`, and the
-  view `signals.loan_clean`. September 2026, loans of $1m+: 8,343 names -> 7,796 borrowers; industry on 78% of loan
+  view `signals.loan_clean`. September 2026: 8,520 names -> 7,969 borrowers; industry on 80% of loan
   dollars (was 1%); seniority on 97% (was 73%). `signals/loan_value.py` reads `signals.loan_clean` when it exists.
 - A flag on nearly every loan of a fund is a misread note or column label, not a fact: AGL Private Credit Income
   showed all 61 loans as non-accrual in June 2026 (valued at 100), StepStone Private Credit 99% as PIK (a
@@ -215,11 +217,12 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   capital were added as the test model `capital` (some lender values some of its debt lower, any seniority; its
   equity carried below cost): pair accuracy +0.3 points at one year (better in 5 of 7 quarters) and +0.4 at six
   months (8 of 11). Not yet the main model.
-- Loans under pressure (`signals/pressure.py`, `signals.pressure_borrowers / _holders / _lenders / _history`): one row
+- Loans under pressure (`signals/pressure.py`, `signals.pressure_borrowers / _holders / _lenders / _history /
+  _disagreements / _disagreement_managers`): one row
   per borrower from each lender's newest report. Troubled = 30%+ of what lenders hold is below 80 cents or not paying;
   slipping = below 90 on average or down 5+ cents in six months; at risk = still 90+ (and not above 102) with a 15%+
-  model chance of a ten-cent cut. Loan funds, JVs and CLOs are set aside as `vehicle`. September 2026: 523 troubled
-  ($22bn), 318 slipping ($19bn), 117 at risk ($9bn). The same sorting on seven past quarters: 41% of slipping and 23%
+  model chance of a ten-cent cut. Loan funds, JVs and CLOs are set aside as `vehicle`. September 2026: 527 troubled
+  ($22bn), 322 slipping ($18bn), 121 at risk ($9bn). The same sorting on seven past quarters: 40% of slipping and 29%
   of at-risk borrowers were troubled within a year, against 3% of steady ones, in every quarter
   (`pressure_history`; only chances from fits that had not seen the outcome). A lender is "under pressure" when
   `signals.forced_seller` flags it; nothing shows that such lenders sell.
@@ -231,6 +234,28 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   merge names ("Atlas" was four companies: a single word now needs the same loan terms at two lenders, and generic
   keys like "finco" never join), and value / cost hides a restructuring (Medallia: $1.9bn at 84 cents became
   $0.5bn at 100 after the lenders took control), so an outcome must look at the amount still lent as well.
+- The current top 20 slipping / at-risk borrowers (September 2026 reports), checked the same way: all 302 lines of
+  $1m+ at 74 lenders equal the tagged figures. The check again found wrong names, each now a rule: an alias must
+  follow the row's own name (a garbled line joined Global Tel*Link to two other companies); `issuer_norm` itself
+  merges names that keep one word (Continental Buyer / Continental Acquisition Holdings), so such names keep their
+  vehicle words (`name_key`), and the same word twice counts as one ("denali denali" was two Ares borrowers); two
+  one-word names are one company only on the same margin and value with the same maturity or a value below 97
+  (Project Cardinal Acquisition, school meals, and Cardinal Parent, insurance software, were both S+4.50% at par;
+  Spark Purchaser and Spark Buyer likewise). A line listing several companies joins the lender that names one of them
+  (`entity`: Ares "Plaskolite PPC Intermediate II LLC and Plaskolite PPC Blocker LLC", Bain the first alone). Names
+  that differ only in the legal form merge without proof (Falcon Buyer Inc. / LLC, not checked): look at the
+  spellings of any borrower shown.
+  What a vehicle name is (Snoopy Bidco, CCBlue Bidco, Confine Visual Bidco) comes from the industry heading in
+  Blackstone's filing or the business description column in Ares's (not tagged: read the HTML).
+- Where lenders disagree (`signals.pressure_disagreements`, one row per borrower x seniority x margin with the widest
+  pair of managers; `signals.pressure_disagreement_managers`, each manager against the others). Only the same piece
+  is compared: same margin, maturities that do not contradict, reports of the same date, $5m+ of face each, term loans
+  only, dollars only, and on value / face amount for lines carried at 90-103% of face. Comparing value / cost per
+  borrower was mostly wrong: different pieces (SonicWall first out / second out, Fortna's receivables line against its
+  term loan), a loan bought second-hand (cost 39, value 35: "90 cents"), a part-drawn revolver. September 2026: 1,365
+  shared pieces ($219bn face), median gap 0.6 cents, 82% within 2 cents; 66 differ by 5+ cents and 25 by 10+ (Securonix
+  48 at Morgan Stanley / 73 at Blue Owl; CDK Global 52 at Blue Owl / 70 at HPS). A 5-cent gap is on 2% of steady
+  pieces and about 40% of troubled or slipping ones. No manager is far from the others on average (all within a cent).
 - Adjusted NAV per share (`signals/fund_value.py`, `signals.fv_funds`) = NAV per share x (1 + expected change of the
   scored loans in dollars / net assets). Tested December 2026 on the filings of June 2024 - March 2026: price against
   adjusted NAV ranks the names like plain price / NAV (rank correlation 0.99; the adjustment is ~2% of NAV, discounts

@@ -18,6 +18,9 @@ Tables (all new):
   signals.pressure_borrowers  today's status, totals, range of values across lenders, signs
   signals.pressure_holders    each lender in each borrower today: amount, value, change, chance
   signals.pressure_lenders    each lender today: how much of its loans sits in each group
+  signals.pressure_disagreements  the same piece of debt (borrower, seniority, margin, maturity) valued differently
+                              by two managers on the same date: the lowest and the highest price per dollar of face
+  signals.pressure_disagreement_managers  each manager against the others on the pieces they share
   signals.pressure_history    the same sorting applied to past quarters and what happened to each
                               group over the following year (the check that the list means something)
 """
@@ -38,6 +41,12 @@ RECENT_DAYS = 135
 VEHICLE_RE = re.compile(r"\b(senior loan (program|fund)|direct lending program|loan (fund|program)|credit fund|clo\b|cdo\b|"
                         r"joint venture|funds and vehicles|credit opportunities partners|collateralized|securitization|"
                         r"treasury|money market)", re.IGNORECASE)
+NEAR_FACE = (0.90, 1.03)         # cost / face amount of a line that was lent, not bought second-hand or part-drawn
+MIN_COMPARED = 5e6               # face amount a manager needs in a piece of debt to be compared on it
+# lines that are not the plain term loan: undrawn parts distort value / face, and "second out" ranks behind "first out"
+OTHER_PIECE_RE = r"(?i)revolv|delayed.draw|\bddtl\b|credit facility|line of credit|(first|second|third|last)[- ]out|\bfilo\b|super.?priority"
+FOREIGN_RE = (r"(?i)euribor|eurointerbank|sonia|sterling|corra|canad|bbsy|bbsw|bankbill|stibor|stockholm|nibor|norweg|"
+              r"saron|swiss|cdor|tokyo|japan|korea|\b(eur|gbp|cad|aud|sek|nok|chf|jpy)\b")
 MAX_AT_RISK_MARK = 1.02          # a loan carried above cost was restructured: its "value" is not a health reading
 
 STATUS_SQL = f"""CASE WHEN bad_share >= {TROUBLED_SHARE} THEN 'troubled'
@@ -181,6 +190,55 @@ def build_pressure(con: duckdb.DuckDBPyConnection, log=print) -> str:
                    / nullif(sum(h.lent) FILTER (WHERE b.status IN ('troubled', 'slipping') AND h.gap_to_others IS NOT NULL), 0) AS gap_on_pressured
         FROM signals.pressure_holders h JOIN signals.pressure_borrowers b USING (borrower_id)
         WHERE b.status <> 'vehicle' GROUP BY 1""")
+    # ---- where managers disagree. Only the same piece of debt is compared: same borrower, seniority and margin,
+    #      maturities that do not contradict each other, reports of the same date. The measure is value per dollar
+    #      of face amount (value / cost flatters a lender who bought the loan cheaply), on lines carried near face
+    #      (a part-drawn line or a second-hand purchase is left out), in dollars (face in euros beside a dollar value),
+    #      term loans only
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE pr_tranche AS
+        SELECT q.borrower_id, q.seniority, round(q.spread * 2000) / 2000 AS margin, date_trunc('month', q.maturity) AS maturity,
+               coalesce(g.manager, q.cik::VARCHAR) AS manager, q.period_end,
+               sum(q.principal) AS par, sum(q.fair_value) AS value, sum(q.fair_value) / sum(q.principal) AS price,
+               coalesce(string_agg(DISTINCT bm.ticker, '/') FILTER (WHERE bm.is_public), '') AS tickers
+        FROM signals.loan_clean q JOIN pr_now n USING (cik, period_end)
+        LEFT JOIN signals.bdc_manager g ON g.cik = q.cik LEFT JOIN ref.bdc_master bm ON bm.cik = q.cik
+        WHERE q.is_debt AND q.data_ok AND q.seniority IS NOT NULL AND q.spread IS NOT NULL AND q.principal >= 1e6
+          AND q.cost / q.principal BETWEEN {NEAR_FACE[0]} AND {NEAR_FACE[1]} AND q.fair_value / q.principal BETWEEN 0 AND 1.05
+          AND NOT regexp_matches(coalesce(q.rate_index, '') || ' ' || q.identifier, '{FOREIGN_RE}')
+          AND NOT regexp_matches(q.identifier, '{OTHER_PIECE_RE}')
+        GROUP BY 1, 2, 3, 4, 5, 6 HAVING sum(q.principal) >= {MIN_COMPARED}""")
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE pr_pairs AS     -- every two managers in the same piece, once
+        SELECT a.borrower_id, a.seniority, a.margin, coalesce(a.maturity, b.maturity) AS maturity,
+               a.manager AS low_manager, a.tickers AS low_tickers, a.par AS low_par, a.price AS low,
+               b.manager AS high_manager, b.tickers AS high_tickers, b.par AS high_par, b.price AS high, b.price - a.price AS gap
+        FROM pr_tranche a JOIN pr_tranche b ON b.borrower_id = a.borrower_id AND b.seniority = a.seniority AND b.margin = a.margin
+             AND b.manager <> a.manager AND abs(date_diff('day', a.period_end, b.period_end)) <= 31
+             AND (a.maturity IS NULL OR b.maturity IS NULL OR abs(date_diff('day', a.maturity, b.maturity)) <= 45)
+             AND (b.price > a.price OR b.price = a.price AND b.manager > a.manager)""")
+    con.execute("""
+        CREATE OR REPLACE TABLE signals.pressure_disagreements AS
+        WITH w AS (SELECT *, row_number() OVER (PARTITION BY borrower_id, seniority, margin
+                                                ORDER BY gap DESC, least(low_par, high_par) DESC) AS rn FROM pr_pairs),
+        k AS (SELECT borrower_id, seniority, margin, count(DISTINCT manager) AS n_managers, sum(par) AS par,
+                     sum(value) / sum(par) AS price FROM pr_tranche GROUP BY 1, 2, 3)
+        SELECT w.borrower_id, b.borrower, b.sector, b.status, w.seniority, w.margin, w.maturity, k.n_managers, k.par, k.price,
+               w.low, w.low_manager, nullif(w.low_tickers, '') AS low_tickers, w.low_par,
+               w.high, w.high_manager, nullif(w.high_tickers, '') AS high_tickers, w.high_par,
+               w.gap, w.gap * w.high_par AS high_writedown      -- what the higher manager would take off at the lower price
+        FROM w JOIN k USING (borrower_id, seniority, margin) JOIN signals.pressure_borrowers b USING (borrower_id)
+        WHERE w.rn = 1 AND b.status <> 'vehicle'""")
+    con.execute("""
+        CREATE OR REPLACE TABLE signals.pressure_disagreement_managers AS
+        WITH s AS (
+            SELECT high_manager AS manager, low_manager AS other, borrower_id, gap AS diff, least(low_par, high_par) AS w FROM pr_pairs
+            UNION ALL
+            SELECT low_manager, high_manager, borrower_id, -gap, least(low_par, high_par) FROM pr_pairs
+        )
+        SELECT manager, count(*) AS comparisons, count(DISTINCT borrower_id) AS borrowers, count(DISTINCT other) AS other_managers,
+               sum(w * diff) / sum(w) AS avg_gap, avg((diff >= 0.05)::INT) AS higher_share, avg((diff <= -0.05)::INT) AS lower_share
+        FROM s GROUP BY 1""")
     # ---- the same sorting on past quarters, and the year that followed. Only chances from a fit that had not seen
     #      the outcome are used; a past quarter with none has nobody "at risk"
     con.execute(f"""

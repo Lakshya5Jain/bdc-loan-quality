@@ -770,3 +770,11 @@ def test_loans_under_pressure_tables(con):
     rate = dict(con.execute(
         "SELECT status, sum(borrowers * troubled_within_a_year) / sum(borrowers) FROM signals.pressure_history GROUP BY 1").fetchall())
     assert rate["slipping"] > 5 * rate["steady"] and rate["at risk"] > 3 * rate["steady"]
+    # disagreements compare managers on the same borrower and seniority
+    odd = con.execute(
+        "SELECT count(*) FROM signals.pressure_disagreements WHERE n_managers < 2 OR gap < 0 OR low > high "
+        "OR low_manager = high_manager OR margin IS NULL OR seniority IS NULL").fetchone()[0]
+    assert odd == 0
+    # a manager is compared with itself nowhere, and the two sides of every comparison cancel out
+    net = con.execute("SELECT abs(sum(comparisons * (higher_share - lower_share))) FROM signals.pressure_disagreement_managers").fetchone()[0]
+    assert net < 1e-6

@@ -2,15 +2,19 @@
 strategy changes): one id per borrower, an industry per borrower, and a seniority for loans whose
 description does not give one.
 
-  core.borrower_map        issuer_norm -> borrower_id, with the rule that joined it
+  core.borrower_names      (issuer_norm, issuer_name) -> borrower_id: what the view joins on
+  core.borrower_map        name key -> borrower_id, with the rule that joined it
   core.borrower_industry   borrower_id -> the industry phrase lenders write and a broad sector
   core.loan_seniority      (loan_id, period_end) -> seniority and where it came from
   core.loan_flags_clean    (loan_id, period_end) -> non-accrual and paid-in-kind flags without blanket misreads
   signals.loan_clean       signals.loan_quarter with all of these added (a view)
 
-Borrower names. `issuer_norm` already drops legal forms. Joined on top of that:
+Borrower names. `issuer_norm` drops legal forms and words like Holdings, Buyer, Acquisition. Where that
+leaves a single word the name keeps those words (`name_key`), so that Continental Buyer and Continental
+Acquisition Holdings are two names. Names are then joined by:
   tokens     the same words once ("high street high street" for "High Street Buyer, Inc. and
              High Street Holdco LLC") and without vehicle words (Purchaser, Finco, Merger Sub, ...)
+  entity     a line naming several companies ("A LLC and B L.P.") and a line naming one of them alone
   alias      "X (dba Y)" / "(f/k/a Y)": X and Y are one borrower when both names are in the data
   rename     a lender's position ends and another of the same size and margin starts the next
              quarter under a name the lender never used before (and only one such pair fits)
@@ -46,9 +50,45 @@ JUNK_RE = re.compile(r"\b(non control|non affiliate|affiliated?|controlled|bank 
 ALIAS_RE = re.compile(r"\((?:d/?b/?a|f/?k/?a|formerly(?: known as)?|n/?k/?a|a/?k/?a)[:\s]+([^)]{3,80})\)", re.IGNORECASE)
 
 
-def clean_key(issuer_norm: str) -> str:
-    """`issuer_norm` with each word once and without vehicle words; a trailing roman numeral goes
-    unless the name is a fund or a securitisation (where the number is the name)."""
+LEGAL_RE = re.compile(r"\b(llc|inc|incorporated|corp|corporation|co|company|ltd|limited|lp|llp|plc|gmbh|sa|sas|bv|nv|ab|ag|"
+                      r"pty|the|of|and|dba|fka|nka)\b")
+
+
+def name_key(issuer_norm: str, issuer_name: str | None) -> str:
+    """What names are compared on. `issuer_norm` drops Holdings, Buyer, Acquisition and the like, which
+    leaves "continental" for both Continental Buyer (health care software) and Continental Acquisition
+    Holdings (car parts). When one word is all that is left, the name keeps those words (only the
+    legal form goes), and the rules below decide whether two such names are one company. The same word
+    twice is still one word: Ares's "Denali Holdco LLC and Denali Topco LLC" (security audits) and "Denali
+    Intermediate Holdings, Inc. and Denali Parent Holdings, L.P." (business data) both came out "denali denali"."""
+    words = set(issuer_norm.split())
+    if len(words) >= 2:
+        return issuer_norm
+    s = re.sub(r"\(.*?\)", " ", (issuer_name or "").lower())
+    s = re.sub(r"\b([a-z])\.", r"\1", s).replace("&", " and ")
+    s = LEGAL_RE.sub(" ", re.sub(r"[^a-z0-9 ]+", " ", s))
+    s = re.sub(r"\s+\d{1,3}$", "", re.sub(r"\s+", " ", s).strip())
+    return s if len(s) >= 3 and words <= set(s.split()) else issuer_norm
+
+
+_LEGAL_END_RE = re.compile(r"\b(llc|l\.l\.c|inc|corp|corporation|ltd|limited|l\.?p|llp|plc|company|co)$", re.IGNORECASE)
+
+
+def entities(issuer_name: str | None) -> list[str]:
+    """The companies a line names when it lists several ("A, Inc. and B L.P.", "A LLC, B LLC and C LP").
+    At least two must end in a legal form, so "Johnson and Johnson" or "Food and Beverage Holdings, Inc." give nothing."""
+    s = re.sub(r"\(.*?\)", " ", issuer_name or "")
+    s = re.sub(r",\s*(?=(?:inc|llc|l\.l\.c|ltd|limited|corp|l\.?p|co)\b)", " ", s, flags=re.IGNORECASE)   # "BVI Medical, Inc." is one name
+    parts = [p.strip(" .,") for p in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", s)]
+    parts = [p for p in parts if p]
+    named = [p for p in parts if _LEGAL_END_RE.search(p)]
+    return named if len(named) >= 2 else []
+
+
+def clean_key(key: str) -> str:
+    """A name key with each word once and without vehicle words (Holdings, Buyer, Purchaser, Finco, ...);
+    a trailing roman numeral goes unless the name is a fund or a securitisation (where the number is the name)."""
+    issuer_norm = normalize_issuer(key) or key
     toks: list[str] = []
     for t in issuer_norm.split():
         if t in VEHICLE_WORDS or t in toks:
@@ -57,7 +97,7 @@ def clean_key(issuer_norm: str) -> str:
     if len(toks) >= 2 and toks[-1] in ROMAN and not KEEP_NUMBERS_RE.search(issuer_norm):
         toks = toks[:-1]
     out = " ".join(toks)
-    return out if len(out) >= 3 else issuer_norm
+    return out if len(out) >= 3 else key
 
 
 def generic(key: str) -> bool:
@@ -96,11 +136,20 @@ class Groups:
 
 
 def _base(con: duckdb.DuckDBPyConnection) -> None:
-    """lq: every trusted holding row with a borrower key; rel: one lender's debt in one borrower per period."""
+    """lq: every trusted holding row, its `issuer_norm` replaced by the name key (the pipeline's key is kept as
+    `issuer_norm_raw`); rel: one lender's debt in one borrower per period."""
+    names = con.execute("SELECT DISTINCT issuer_norm, issuer_name FROM signals.loan_quarter WHERE data_ok AND issuer_norm <> ''").fetchall()
+    con.register("nk_frame", pd.DataFrame([(n, nm, name_key(n, nm)) for n, nm in names],
+                                          columns=["issuer_norm_raw", "issuer_name", "name_key"]))
+    con.execute("CREATE OR REPLACE TEMP TABLE nk AS SELECT * FROM nk_frame")
+    con.unregister("nk_frame")
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE lq AS
-        SELECT q.*, {QTR.format(c='q.period_end')} AS qtr
-        FROM signals.loan_quarter q WHERE q.data_ok AND q.issuer_norm <> ''""")
+        SELECT q.* EXCLUDE (issuer_norm), q.issuer_norm AS issuer_norm_raw, k.name_key AS issuer_norm,
+               {QTR.format(c='q.period_end')} AS qtr
+        FROM signals.loan_quarter q
+        JOIN nk k ON k.issuer_norm_raw = q.issuer_norm AND k.issuer_name IS NOT DISTINCT FROM q.issuer_name
+        WHERE q.data_ok AND q.issuer_norm <> ''""")
     con.execute("""
         CREATE OR REPLACE TEMP TABLE rel AS
         SELECT cik, issuer_norm, period_end, any_value(qtr) AS qtr, sum(cost) AS cost, sum(fair_value) / nullif(sum(cost), 0) AS mark,
@@ -117,7 +166,10 @@ def build_borrower_map(con: duckdb.DuckDBPyConnection, log=print) -> dict:
     stats: Counter = Counter()
     # 1. the same words. When one word is all that is left ("Atlas" from Atlas Borrower, Atlas Purchaser,
     #    Atlas US Finco, Atlas Bidco Pty: four companies), the names must also be held on the same terms by
-    #    two lenders in the same quarter; names that differ only by a repeated word need no such proof
+    #    two lenders in the same quarter: the same margin and value, and either the same maturity or a value
+    #    below 97 cents. Two loans at par on a common margin prove nothing (Project Cardinal Acquisition, school
+    #    meals, and Cardinal Parent, insurance software, both S+4.50% at 100). Names that differ only by a
+    #    repeated word need no such proof
     by_clean: dict[str, list[str]] = defaultdict(list)
     for k, _, _ in keys:
         by_clean[clean_key(k)].append(k)
@@ -129,7 +181,8 @@ def build_borrower_map(con: duckdb.DuckDBPyConnection, log=print) -> dict:
         SELECT DISTINCT a.issuer_norm, b.issuer_norm
         FROM k a JOIN k b ON b.clean = a.clean AND b.qtr = a.qtr AND b.cik <> a.cik AND b.issuer_norm <> a.issuer_norm
              AND abs(a.spread - b.spread) <= 0.0005 AND abs(a.mark - b.mark) <= 0.01
-             AND (a.maturity IS NULL OR b.maturity IS NULL OR a.maturity = b.maturity)""").fetchall())
+             AND (date_trunc('month', a.maturity) = date_trunc('month', b.maturity)
+                  OR (a.maturity IS NULL OR b.maturity IS NULL) AND a.mark < 0.97 AND b.mark < 0.97)""").fetchall())
     con.unregister("doubt_frame")
     for ck, same in by_clean.items():
         for i, other in enumerate(same[1:], 1):
@@ -137,15 +190,31 @@ def build_borrower_map(con: duckdb.DuckDBPyConnection, log=print) -> dict:
                 if " " in ck or set(first.split()) == set(other.split()) or (first, other) in proven or (other, first) in proven:
                     stats["tokens"] += g.join(first, other, "tokens")
                     break
+    # 1b. a line that names several companies is the borrower another lender calls by one of them: Ares writes
+    #     "Plaskolite PPC Intermediate II LLC and Plaskolite PPC Blocker LLC", Bain "Plaskolite PPC Intermediate II LLC"
+    have = {k for k, _, _ in keys}
+    listed = con.execute("SELECT DISTINCT issuer_norm, issuer_name FROM lq WHERE issuer_name LIKE '% and %' OR issuer_name LIKE '%,%,%'").fetchall()
+    for k, own in listed:
+        for ent in entities(own):
+            ek = name_key(normalize_issuer(ent), ent)
+            if ek != k and ek in have and not generic(ek) and not generic(clean_key(ek)):
+                stats["entity"] += g.join(k, ek, "entity", max_size=6)
     # an alias may point at a name only when that name means one borrower
     known = {ck: same[0] for ck, same in by_clean.items() if len({g.find(k) for k in same}) == 1 and not generic(ck)}
     # 2. dba / formerly known as
-    names = con.execute("SELECT DISTINCT issuer_norm, identifier FROM lq WHERE identifier LIKE '%(%'").fetchall()
-    for k, name in names:
-        for alias in ALIAS_RE.findall(name or ""):
-            a = clean_key(normalize_issuer(alias))
-            if a in known and len(a) >= 4 and not generic(a) and not generic(k):
-                stats["alias"] += g.join(k, known[a], "alias", max_size=6)
+    #    The parenthesis must follow the row's own name: a line that strings several companies together once
+    #    joined Global Tel*Link to a consumer lender and a freight forwarder
+    names = con.execute("SELECT DISTINCT issuer_norm, issuer_name, identifier FROM lq WHERE identifier LIKE '%(%'").fetchall()
+    for k, own, ident in names:
+        at = ident.find(own) if own else -1
+        if at < 0:
+            continue
+        m = ALIAS_RE.search(ident[at + len(own): at + len(own) + 110])
+        if m is None or m.start() > 12:
+            continue
+        a = clean_key(normalize_issuer(m.group(1)))
+        if a in known and len(a) >= 4 and not generic(a) and not generic(k):
+            stats["alias"] += g.join(k, known[a], "alias", max_size=6)
     # 3. a lender's position ends and one of the same size and margin starts under a new name. Sizes repeat
     #    (many loans are $10.0m at S+5.00%), so the pair must also be seen at a second lender, share a word,
     #    or agree on maturity and value
@@ -201,8 +270,13 @@ def build_borrower_map(con: duckdb.DuckDBPyConnection, log=print) -> dict:
             rows.append((k, head, name_of[head], len(grp), g.rule.get(k) if len(grp) > 1 else None))
     frame = pd.DataFrame(rows, columns=["issuer_norm", "borrower_id", "borrower_name", "n_names", "joined_by"])
     con.register("bm_frame", frame)
-    con.execute("CREATE OR REPLACE TABLE core.borrower_map AS SELECT * FROM bm_frame")
+    con.execute("CREATE OR REPLACE TEMP TABLE bm AS SELECT * FROM bm_frame")          # name key -> borrower
     con.unregister("bm_frame")
+    con.execute("""CREATE OR REPLACE TABLE core.borrower_map AS
+                   SELECT issuer_norm AS name_key, borrower_id, borrower_name, n_names, joined_by FROM bm""")
+    con.execute("""CREATE OR REPLACE TABLE core.borrower_names AS
+                   SELECT k.issuer_norm_raw AS issuer_norm, k.issuer_name, k.name_key, b.borrower_id, b.borrower_name
+                   FROM nk k JOIN bm b ON b.issuer_norm = k.name_key""")
     out = {"names": len(keys), "borrowers": len(members), "joined": dict(stats)}
     log(f"  borrower names: {len(keys):,} names -> {len(members):,} borrowers; joined by {dict(stats)}")
     return out
@@ -282,6 +356,10 @@ SECTOR_FIXES: list[tuple[str, str]] = [
     ("gft infrastructure", "Industrials & materials"), ("odevo", "Real estate"), ("jss holdings", "Business services"),
     ("magnesium borrowerco", "Software"), ("onex baltimore", "Business services"),
     ("enstructure", "Transport & logistics"), ("retained vantage data centers", "Technology"),
+    # read from the industry heading or business description in the filing (Blackstone, Ares; September 2026)
+    ("snoopy bidco", "Health care"), ("ccblue bidco", "Health care"), ("healthcomp holding", "Health care"),
+    ("confine visual", "Software"), ("himalaya topco", "Software"),          # software for health insurers
+    ("plaskolite", "Industrials & materials"),                                # acrylic sheet maker
 ]
 
 
@@ -367,7 +445,7 @@ def build_borrower_industry(con: duckdb.DuckDBPyConnection, log=print) -> dict:
     con.execute("""
         CREATE OR REPLACE TEMP TABLE ind_votes AS
         SELECT b.borrower_id, i.phrase, count(DISTINCT i.cik) AS lenders
-        FROM ind_frame i JOIN core.borrower_map b USING (issuer_norm) GROUP BY 1, 2""")
+        FROM ind_frame i JOIN bm b USING (issuer_norm) GROUP BY 1, 2""")
     votes = con.execute("SELECT borrower_id, phrase, lenders FROM ind_votes").fetchall()
     by_b: dict[str, Counter] = defaultdict(Counter)
     for b, phrase, n in votes:
@@ -382,7 +460,7 @@ def build_borrower_industry(con: duckdb.DuckDBPyConnection, log=print) -> dict:
         out.append((b, best, sector, sum(c.values()), len(sectors)))
     frame = pd.DataFrame(out, columns=["borrower_id", "industry", "sector", "n_lenders_naming_it", "n_sectors_named"])
     frame["checked_by_hand"] = False
-    names = con.execute("SELECT DISTINCT borrower_id, lower(borrower_name) FROM core.borrower_map").fetchall()
+    names = con.execute("SELECT DISTINCT borrower_id, lower(borrower_name) FROM bm").fetchall()
     corrected = filled = 0
     have = {b: i for i, b in enumerate(frame["borrower_id"])}
     add = []
@@ -456,7 +534,7 @@ def build_loan_seniority(con: duckdb.DuckDBPyConnection, log=print) -> dict:
         SELECT q.loan_id, q.period_end, q.cik, q.qtr, q.cost, q.spread, q.instrument_type, b.borrower_id,
                coalesce(g.manager, q.cik::VARCHAR) AS manager, f.first_lien_share,
                CASE q.instrument_type {' '.join(f"WHEN '{k}' THEN '{v}'" for k, v in SENIORITY_OF_TYPE.items())} END AS said
-        FROM lq q JOIN core.borrower_map b USING (issuer_norm) LEFT JOIN signals.bdc_manager g USING (cik)
+        FROM lq q JOIN bm b USING (issuer_norm) LEFT JOIN signals.bdc_manager g USING (cik)
         LEFT JOIN fm_frame f ON f.cik = q.cik AND f.period_end = q.period_end
         WHERE q.is_debt""")
     con.execute("""
@@ -520,7 +598,7 @@ def coverage(con: duckdb.DuckDBPyConnection) -> dict:
         CREATE OR REPLACE TEMP TABLE cov AS
         SELECT q.cik, q.issuer_norm, q.cost, q.industry AS old_industry, q.instrument_type, b.borrower_id, i.sector, s.seniority,
                s.seniority_source, coalesce(g.manager, q.cik::VARCHAR) AS manager, src.how AS own_industry
-        FROM lq q JOIN core.borrower_map b USING (issuer_norm) LEFT JOIN core.borrower_industry i USING (borrower_id)
+        FROM lq q JOIN bm b USING (issuer_norm) LEFT JOIN core.borrower_industry i USING (borrower_id)
         LEFT JOIN core.loan_seniority s USING (loan_id, period_end) LEFT JOIN signals.bdc_manager g USING (cik)
         LEFT JOIN (SELECT cik, issuer_norm, min(how) AS how FROM core.loan_industry_source GROUP BY 1, 2) src USING (cik, issuer_norm)
         WHERE q.is_debt AND q.cost >= 1e6 AND q.period_end = DATE '{last}'""")
@@ -552,7 +630,8 @@ def build_loan_enrich(con: duckdb.DuckDBPyConnection, log=print) -> str:
         CREATE OR REPLACE VIEW signals.loan_clean AS
         SELECT q.*, b.borrower_id, b.borrower_name, i.industry AS borrower_industry, i.sector, s.seniority, s.seniority_source,
                coalesce(c.nonaccrual_clean, q.nonaccrual_flag) AS nonaccrual_clean, coalesce(c.pik_clean, q.pik_flag) AS pik_clean
-        FROM signals.loan_quarter q LEFT JOIN core.borrower_map b USING (issuer_norm)
+        FROM signals.loan_quarter q
+        LEFT JOIN core.borrower_names b ON b.issuer_norm = q.issuer_norm AND b.issuer_name IS NOT DISTINCT FROM q.issuer_name
         LEFT JOIN core.borrower_industry i USING (borrower_id) LEFT JOIN core.loan_seniority s USING (loan_id, period_end)
         LEFT JOIN core.loan_flags_clean c USING (loan_id, period_end)""")
     c = coverage(con)
