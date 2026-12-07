@@ -121,7 +121,8 @@ DEALS = [
      "source": "Alternative Credit Investor, 27 October 2026",
      "url": "https://alternativecreditinvestor.com/2026/10/27/ares-capital-to-acquire-midcap-financial-from-apollo-for-2-6bn/"},
     {"cik": 1578348, "announced": "2026-11-11", "kind": "sold itself", "buyer_cik": 1372807, "price": None,
-     "what": "Agreed to merge into BCP Investment Corp; its holders get 90% of net asset value, paid in BCP shares",
+     "what": "Agreed to merge into BCP Investment Corp; its holders get 90% of net asset value in BCP shares, counted at "
+             "BCP's net asset value rather than its lower share price",
      "source": "Company release, 11 November 2026",
      "url": "https://www.theglobeandmail.com/investing/markets/stocks/ICMB/pressreleases/8822929/"
             "investcorp-credit-management-bdc-announces-merger-agreement-with-bcic/"},
@@ -321,6 +322,12 @@ def build_deals(con: duckdb.DuckDBPyConnection) -> list[tuple]:
                    count(*) OVER (PARTITION BY period_end) AS n_funds
             FROM signals.bdc_quarter WHERE data_ok AND debt_cost >= {DEAL_RANK_MIN} AND pct_debt_below_90 IS NOT NULL
         ),
+        px AS (SELECT ticker, date, close, row_number() OVER (PARTITION BY ticker ORDER BY date) AS rn FROM market.prices),
+        mv AS (      -- the stock either side of the news: the last close before it, and the close of the second day
+            SELECT x.cik, l.ticker, arg_max(p.close, p.date) FILTER (WHERE p.date < x.announced) AS price_before,
+                   min(p.rn) FILTER (WHERE p.date >= x.announced) AS rn0
+            FROM deal_frame x JOIN {LISTED_EVER_SQL} l USING (cik) JOIN px p ON p.ticker = l.ticker GROUP BY 1, 2
+        ),
         d AS (
             SELECT x.*,
                    (SELECT max(q.period_end) FROM q WHERE q.cik = x.cik AND q.filed < x.announced) AS as_of,
@@ -341,7 +348,9 @@ def build_deals(con: duckdb.DuckDBPyConnection) -> list[tuple]:
                -- the book either side of the news: what was sold, and what stayed
                CASE WHEN d.after IS NOT NULL THEN qb.debt_cost_marked END AS book_before,
                CASE WHEN d.after IS NOT NULL THEN qb.debt_cost_below_90 END AS below_90_before,
-               qa.debt_cost_marked AS book_after, qa.debt_cost_below_90 AS below_90_after
+               qa.debt_cost_marked AS book_after, qa.debt_cost_below_90 AS below_90_after,
+               -- what a short in the stock lost on the news: two trading days, so an evening announcement is caught
+               mv.price_before, pa.close AS price_after, pa.close / mv.price_before - 1 AS price_move
         FROM d LEFT JOIN ref.bdc_master m USING (cik) LEFT JOIN {LISTED_EVER_SQL} l ON l.cik = d.cik
         LEFT JOIN ref.bdc_master bm ON bm.cik = d.buyer_cik
         LEFT JOIN q ON q.cik = d.cik AND q.period_end = d.as_of
@@ -351,6 +360,7 @@ def build_deals(con: duckdb.DuckDBPyConnection) -> list[tuple]:
         LEFT JOIN signals.bdc_fundamentals f ON f.cik = d.cik AND f.period_end = d.as_of
         LEFT JOIN q qb ON qb.cik = d.cik AND qb.period_end = d.before
         LEFT JOIN q qa ON qa.cik = d.cik AND qa.period_end = d.after
+        LEFT JOIN mv ON mv.cik = d.cik LEFT JOIN px pa ON pa.ticker = mv.ticker AND pa.rn = mv.rn0 + 1
         ORDER BY d.announced""")
     con.execute(f"""
         CREATE OR REPLACE TABLE signals.pressure_deal_test AS

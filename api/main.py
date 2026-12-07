@@ -407,6 +407,9 @@ def lab():
         "periods": db.rows("SELECT * FROM signals.lab_variant_periods ORDER BY variant, qtr"),
         "signals": db.rows("SELECT * FROM signals.lab_signal_summary ORDER BY ic_tstat DESC"),
         "book_largecap": db.rows(f"SELECT {LAB_BOOK_COLS}, dollar_vol, rank_lc, n_lc, side_lc FROM signals.lab_book_largecap ORDER BY rank_lc"),
+        # listed funds that sold themselves or their loans, and what the stock did on the news: a risk to the short book
+        "sold": _optional("pressure_deals", "SELECT ticker, lender, announced, kind, as_of, price_move FROM signals.pressure_deals "
+                                            "WHERE traded AND price_move IS NOT NULL ORDER BY announced"),
         # the book in names trading $2m+ a day: what the pitch page leads with
         "book_tradable": _optional("lab_book_tradable", f"SELECT {LAB_BOOK_COLS}, dollar_vol, rank_lc, n_lc, side_lc FROM signals.lab_book_tradable ORDER BY rank_lc"),
         "book_5": db.rows(f"SELECT {LAB_BOOK_COLS}, generosity, generosity_rank, health5, rank5, n5, side5 FROM signals.lab_book_5 ORDER BY rank5"),

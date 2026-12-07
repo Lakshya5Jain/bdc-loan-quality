@@ -197,7 +197,8 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   +1.9% after) is shown as the flattering version, not the headline. The page computes the yearly figures from
   `lab.periods`. The overview and the three sections have a "Download PDF" button
   (`PdfButton` in `components/Page.tsx`): the file from `soi export-pdf` (`web/public/data/pdf/<name>.pdf`, part of the
-  data bundle) when it exists, else the browser's print dialog; `@media print` in `styles.css` lays every page out
+  data bundle) when it exists, else the browser's print dialog; the export prints a page again when the site's
+  typefaces (loaded from a font server) had not arrived and Chrome fell back to Helvetica; `@media print` in `styles.css` lays every page out
   for A4 (no navigation, tables in full, charts scaled). Checked at 360-1440 px with a temporary page that loads each
   route in an iframe and compares `scrollWidth` with `clientWidth`: no page scrolls sideways (wide tables scroll
   inside their panel). BdcList / BdcDetail, Borrowers / BorrowerDetail, LoanDetail, Method and
@@ -276,7 +277,10 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   Over every report of a listed fund since 2022: 115 showed the fund close to the limit and 12% of those were
   followed by a sale within a year, against 2% of the 759 others (reports of one fund are not independent; reports of
   the last year have had less than a year). TCP's loans below 90 cents stayed: $232m of $1,284m before the sale,
-  $213m of $531m after. Close to the limit in the newest reports and not in a deal: BCIC, OFS, GECC. Seven sales is a
+  $213m of $531m after. Every seller's stock rose on the news (`price_move`: last close before to the close of the
+  second trading day): BKCC +7%, OBDE +2%, LRFC +1%, MRCC +11%, TCPC +17%, MFIC +22%, ICMB +76%. TCPC and MFIC were
+  shorts of the tradable book at the time, so the pitch page lists "the weak funds are the ones that get bought" as a
+  risk (`sold` in `/api/lab`). Close to the limit in the newest reports and not in a deal: BCIC, OFS, GECC. Seven sales is a
   small number: add a deal to `DEALS` when one is announced and keep the wording modest. A fund absorbing another
   (Chicago Atlantic BDC and its sister REIT, June 2026) is a buyer, not a seller. Merged-away funds are listed through
   `ref.former_tickers` (`LISTED_EVER_SQL`).

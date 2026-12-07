@@ -1,11 +1,12 @@
 import { Link } from 'react-router-dom'
-import { pct, titleCase, usd } from '../lib/format'
+import { pct, signedPct, titleCase, usd } from '../lib/format'
 
 export type Deal = {
   cik: number; lender: string; ticker: string | null; traded: boolean; announced: string; kind: string; what: string; source: string; url: string
   price_to_nav: number | null; as_of: string; coverage: number | null; near_limit: boolean; reports_near: number
   below_90: number | null; below_90_year_before: number | null
   book_before: number | null; below_90_before: number | null; book_after: number | null; below_90_after: number | null
+  price_move?: number | null
 }
 export type DealTest = { row_order: number; reports: number; funds: number; followed: number; rate: number; sellers: number; seller_names?: string | null }
 export type NearNow = { ticker: string; coverage: number }
@@ -39,6 +40,7 @@ export default function Deals({ deals, test, nearNow }: { deals: Deal[]; test: D
                 <th title="The newest report that was public before the news">Last report before</th>
                 <th title="Net assets plus borrowings, divided by borrowings, from the balance sheet in that report. The legal minimum is 1.50; we call 1.70 or less close to the limit.">Assets per $1 borrowed</th>
                 <th title="Share of its loans, at cost, valued below 90 cents: a year before that report, and in it">Loans below 90 cents</th>
+                <th title="Change in the share price from the last close before the news to the close of the second trading day">Stock on the news</th>
               </tr>
             </thead>
             <tbody>
@@ -56,6 +58,7 @@ export default function Deals({ deals, test, nearNow }: { deals: Deal[]; test: D
                       <span className="sub2">{d.coverage < 1.5 ? 'below the minimum' : d.near_limit ? 'close to the limit' : 'room to spare'}{d.reports_near > 1 ? `, ${d.reports_near} reports in a row` : ''}</span></>
                   )}</td>
                   <td>{d.below_90_year_before == null ? '' : `${pct(d.below_90_year_before)} → `}<b>{pct(d.below_90)}</b></td>
+                  <td>{d.price_move == null ? <span className="muted">not listed</span> : <b className={d.price_move >= 0 ? 'pos' : 'neg'}>{signedPct(d.price_move, 0)}</b>}</td>
                 </tr>
               ))}
             </tbody>

@@ -17,6 +17,10 @@ PAGES = {"overview": "/", "loans-under-pressure": "/loans-under-pressure", "mark
 CHROME_PATHS = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
 WINDOW = "740,1200"        # about the width of the paper, so charts are drawn at the size they are printed
 MIN_BYTES = 20_000         # a page that failed to load prints as a near-empty file
+# The site's typefaces come from a font server. When they have not arrived by the time Chrome prints, the page is
+# set in the system's fallback faces and looks unlike the site: such a file is thrown away and printed again.
+SITE_FONTS = (b"IBMPlex", b"SourceSerif")
+TRIES = 4
 
 
 def find_chrome() -> str:
@@ -32,12 +36,20 @@ def export_pdf(base: str = "http://localhost:5173", out_dir: Path | None = None,
     chrome, made = find_chrome(), []
     for name, path in PAGES.items():
         out = out_dir / f"{name}.pdf"
-        out.unlink(missing_ok=True)
-        subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-pdf-header-footer", f"--print-to-pdf={out}",
-                        f"--window-size={WINDOW}", "--virtual-time-budget=20000", base.rstrip("/") + path],
-                       check=True, timeout=240, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not out.exists() or out.stat().st_size < MIN_BYTES:
-            raise RuntimeError(f"{name}: no page was printed from {base}{path} (is the site running?)")
+        for attempt in range(1, TRIES + 1):
+            out.unlink(missing_ok=True)
+            subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-pdf-header-footer", f"--print-to-pdf={out}",
+                            f"--window-size={WINDOW}", f"--virtual-time-budget={20000 * attempt}", base.rstrip("/") + path],
+                           check=True, timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not out.exists() or out.stat().st_size < MIN_BYTES:
+                raise RuntimeError(f"{name}: no page was printed from {base}{path} (is the site running?)")
+            data = out.read_bytes()
+            if all(f in data for f in SITE_FONTS):
+                break
+            log(f"  {name}: printed without the site's typefaces (try {attempt} of {TRIES})")
+        else:
+            out.unlink(missing_ok=True)
+            raise RuntimeError(f"{name}: the site's typefaces never loaded (no connection to the font server?)")
         log(f"  {out.relative_to(PROJECT_ROOT)}: {out.stat().st_size / 1e3:,.0f} kB")
         made.append(out)
     return made

@@ -23,7 +23,8 @@ type LabPeriod = {
   variant: string; qtr: string; n_names: number; n_side: number; long_excess: number; short_excess: number; spread_gross: number
   trading_cost: number; borrow_cost: number; spread_net: number; longs: string; shorts: string
 }
-type Lab = { variants: Variant[]; periods: LabPeriod[]; book_tradable?: BookRow[] }
+type Sold = { ticker: string; announced: string; kind: string; as_of: string; price_move: number }
+type Lab = { variants: Variant[]; periods: LabPeriod[]; book_tradable?: BookRow[]; sold?: Sold[] }
 
 const TRADABLE = 'floor_2m'      // the version the page leads with: names trading $2m or more a day
 const SIGNAL_LABEL: Record<string, string> = {
@@ -60,6 +61,9 @@ export default function LongShort() {
   const sides = periods.map((p) => p.n_side)
   const last3 = periods.slice(-3)
   const lostLately = last3.filter((p) => p.spread_net < 0).length
+  // shorts of this book that were sold, or sold their loans, while held: the book formed on the fund's last report before the news
+  const soldShorts = (lab.data.sold ?? []).filter((d) => periods.some((p) => p.qtr.slice(0, 10) === d.as_of.slice(0, 10) && p.shorts.split(',').includes(d.ticker)))
+  const monthYear = (d: string) => new Date(d).toLocaleDateString('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' })
   const nav = signals.find((x) => x.signal === 'nav_chg_4q')
   // today's book among the names a fund can trade; an older database only has the every-name book
   const tradable = lab.data.book_tradable ?? []
@@ -200,6 +204,7 @@ export default function LongShort() {
           <ul style={{ margin: 0, paddingLeft: 20 }}>
             <li><b>A short history.</b> {r.n} quarters from late 2022: one credit cycle. Its first hard stretch is the last three quarters of reports, when borrowers began going bad at a clearly higher rate. In those quarters the book made {last3.map((p) => signedPct(p.spread_net)).join(', ')} after costs, against {signedPct(r.mean)} on average.</li>
             <li><b>A small book.</b> {Math.min(...sides)} to {Math.max(...sides)} stocks a side, so one name can decide a quarter, and only a small fund could run it.</li>
+            <li><b>The weak funds are the ones that get bought.</b> A fund in trouble may sell itself or its loans, and its stock jumps on the news, which is a loss for anyone short.{soldShorts.length > 0 && <> It happened to {soldShorts.length} of this book's shorts: {soldShorts.map((d) => `${d.ticker} ${signedPct(d.price_move, 0)} in two days (${monthYear(d.announced)})`).join(', ')}.</>} The <Link to="/market">market page</Link> lists every such sale.</li>
             <li><b>The same names repeat.</b> A handful of stocks sit on each side nearly every quarter, so the quarters are not independent tests.</li>
             <li><b>The score trusts each fund's own values.</b> A fund that values its loans generously looks healthy until it stops.{longs.some((b) => b.ticker === 'HTGC') && <> Hercules Capital, in the long book, was the subject of a short-seller report in February 2026 (Hunterbrook) that questioned its loan values and the interest it takes in kind; the score cannot judge that.</>}</li>
             <li><b>Costs are assumptions.</b> Real trading and borrowing costs differ by fund and by day, and shares to borrow are not always there.</li>
