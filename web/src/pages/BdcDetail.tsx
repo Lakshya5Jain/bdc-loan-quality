@@ -5,7 +5,7 @@ import DataTable, { Col } from '../components/DataTable'
 import Stat from '../components/Stat'
 import { useApi } from '../lib/api'
 import { bn, bucketLabel, cls, mm, num, pct, signed, signedPct, titleCase } from '../lib/format'
-import type { ScreenRow } from './Screener'
+import type { ScreenRow } from '../lib/types'
 import { G } from '../lib/glossary'
 import { Explain, PageHeader, Section } from '../components/Page'
 
@@ -118,14 +118,14 @@ export default function BdcDetail() {
   const rankWord = (r: number) => r <= 0.2 ? 'among the healthiest fifth' : r <= 0.4 ? 'better than most' : r <= 0.6 ? 'about the middle' : r <= 0.8 ? 'worse than most' : 'among the sickest fifth'
   return (
     <div>
-      <PageHeader eyebrow={data.bdc.is_public ? 'Universe · public BDC' : 'Universe · private BDC'} title={titleCase(data.bdc.name)} ticker={data.bdc.ticker} lede={summary.replace(data.bdc.name, titleCase(data.bdc.name))} />
+      <PageHeader eyebrow={data.bdc.is_public ? 'Fund · listed BDC' : 'Fund · private BDC'} title={titleCase(data.bdc.name)} ticker={data.bdc.ticker} lede={summary.replace(data.bdc.name, titleCase(data.bdc.name))} />
       <div className="sub">
         Latest filing {latest.period_end} · {latest.n_holdings} holdings, {latest.n_debt} debt positions · data check {num(latest.coverage, 2)}
         {!latest.data_ok && <span className="warn"> · this quarter did not reconcile to the reported total and is excluded from scores</span>}
       </div>
       {st && (
         <Explain>
-          <p><b>Default strategy: {st.side ? <span className={`tag ${st.side}`}>{st.side}</span> : 'no position'}</b>, ranked {st.rank} of {st.n} liquid public BDCs on the health score ({num(st.health, 2)}). On the four inputs it is {rankWord(1 - st.pct_debt_below_90_rank)} for loans below 90, {rankWord(1 - st.pct_debt_below_95_rank)} for loans below 95, {rankWord(1 - st.debt_mark_rank)} on average mark, and {rankWord(1 - st.nav_chg_4q_rank)} on the year's NAV change. See <Link to="/methods">methods</Link> for how the score is built and <Link to="/results">results</Link> for how it has done.</p>
+          <p><b>Long / short: {st.side ? <span className={`tag ${st.side}`}>{st.side}</span> : 'no position'}</b>, ranked {st.rank} of {st.n} liquid public BDCs on the health score ({num(st.health, 2)}). On the four inputs it is {rankWord(1 - st.pct_debt_below_90_rank)} for loans below 90, {rankWord(1 - st.pct_debt_below_95_rank)} for loans below 95, {rankWord(1 - st.debt_mark_rank)} on average mark, and {rankWord(1 - st.nav_chg_4q_rank)} on the year's NAV change. See <Link to="/methods">methods</Link> for how the score is built and the <Link to="/long-short">long / short pitch</Link> for how it has done.</p>
         </Explain>
       )}
       {!st && data.bdc.is_public && <Explain kind="quiet"><p><b>Not in the default strategy.</b> Either the latest quarter did not pass the data check, the book has fewer than ten loans, or the stock trades less than $100,000 a day.</p></Explain>}

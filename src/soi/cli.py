@@ -199,6 +199,16 @@ def build_pressure_cmd():
         typer.echo(build_pressure(con, log=typer.echo))
 
 
+@build_app.command("study")
+def build_study_cmd():
+    """The loan study: the market by quarter, which loans go bad, how early it shows, sectors."""
+    from soi.db import db
+    from soi.signals.loan_study import build_loan_study
+
+    with db() as con:
+        typer.echo(build_loan_study(con, log=typer.echo))
+
+
 @build_app.command("all")
 def build_all():
     from soi.db import db
@@ -206,6 +216,7 @@ def build_all():
     from soi.signals.forced_sellers import build_forced_sellers
     from soi.signals.fundamentals import build_fundamentals
     from soi.signals.insights import build_insights
+    from soi.signals.loan_study import build_loan_study
     from soi.signals.loan_value import build_loan_value
     from soi.signals.market import build_screen
     from soi.signals.neighbors import build_neighbors
@@ -220,7 +231,7 @@ def build_all():
         # loans under pressure reads the loan value and the forced-seller flags
         for step in (build_holdings, build_loans, build_signals, build_fundamentals, build_screen, build_insights,
                      build_stale_marks, build_forced_sellers, build_neighbors, build_loan_enrich, build_loan_value,
-                     build_pressure):
+                     build_pressure, build_loan_study):
             typer.echo(step(con))
 
 

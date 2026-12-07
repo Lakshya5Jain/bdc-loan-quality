@@ -16,7 +16,7 @@ def test_signs_are_listed_in_plain_words_and_skip_what_is_missing():
     row = {"bad_share": 0.0, "chg_2q": -0.11, "pik_share": 0.9, "mark_low": 0.82, "mark_high": 0.90, "n_lenders": 6,
            "junior_share": 0.0, "margin": float("nan"), "n_pressured": 1}
     assert pr.signs(row) == ("cut 11 cents in six months; carries paid-in-kind interest; "
-                             "lenders value it from 82 to 90 cents; 1 holder under pressure")
+                             "lenders value it from 82 to 90 cents; 1 holder near its borrowing limit")
     assert pr.signs({"bad_share": 0.5, "chg_2q": None, "mark_low": 0.6, "mark_high": 0.6, "n_lenders": 1}) == \
         "50% of it valued below 80 cents or not paying"
     assert pr.signs({"bad_share": 0.0, "junior_share": 1.0, "margin": 0.09}) == "junior debt; margin 9.0%"

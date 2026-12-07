@@ -28,6 +28,7 @@ uv run soi build stale|forced|neighbors   # stale marks, forced-seller flags, ne
 uv run soi build clean             # loan clean-up beside the loan table: borrower ids, industry, seniority, flag misreads (run before loanvalue)
 uv run soi build loanvalue         # loan value estimate: chance of a ten-point write-down per position (also in build all, ~1.5 min)
 uv run soi build pressure          # loans under pressure: troubled / slipping / at-risk borrowers with every lender (needs clean + loanvalue)
+uv run soi build study             # the loan study behind the market page: market by quarter, what goes bad, how early, sectors (also in build all)
 uv run soi build fundvalue         # adjusted NAV per share from the loan estimate + its stock test; needs loanvalue and backtest first
 uv run soi serve                   # or: uv run uvicorn api.main:app --port 8000
 npm --prefix web run dev           # http://localhost:5173
@@ -180,14 +181,22 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
 ## Layout
 - `src/soi/ingest/` download + raw load; `transform/` holdings pivot, identifier parsing, loan linking;
   `signals/` loan flags, BDC rollups, market screen; `db.py` schema + connection; `cli.py`.
-- `api/main.py` endpoints read DuckDB read-only via `api/db.py` (per-request cursor);
-  `web/src/pages` Screener, BdcList, BdcDetail, LoanDetail, Borrowers, BorrowerDetail, Status.
+- `api/main.py` endpoints read DuckDB read-only via `api/db.py` (per-request cursor).
+- The site (since December 2026) is a home page and three sections: `web/src/pages/LongShort.tsx` (`/long-short`, the
+  hedge fund pitch: `/api/strategy`, `/api/lab`), `Pressure.tsx` (`/loans-under-pressure`: `/api/pressure`) and
+  `Market.tsx` (`/market`: `/api/market`). BdcList / BdcDetail, Borrowers / BorrowerDetail, LoanDetail, Method and
+  Glossary stay as look-up pages; the earlier pages (Overview, Data, Results, Book, Screener, Vintages, Scorecards,
+  Watchlists, Stale marks, Neighbours, Signal tests, Status) are gone and their addresses redirect (`MOVED` in
+  `main.tsx`); their API endpoints remain. The public site reads `pressure.json` and `market.json` from the data
+  bundle (`soi export-static`), so a push of the new pages must go out together with a data publish. To look at a page
+  without a browser tool: headless Chrome (`--headless=new --screenshot=... --window-size=1440,5000
+  --virtual-time-budget=15000 http://localhost:5173/market`).
 - Derived tables: `core.holdings` (one row per holding-period, subtotals/JV rows removed; see
   `core.holdings_excluded`, `core.holdings_jv`, `core.reconciliation`), `core.loans` + `core.loan_history`
   (loan_id stable across quarters), `signals.loan_quarter`, `signals.bdc_quarter`, `signals.bdc_latest`,
   `signals.migration`, `signals.borrower_marks`, `signals.bdc_generosity`, `market.prices`, `market.nav`,
   `market.screen`, `signals.bdc_fundamentals` (NII, coverage, leverage, NAV trend), `signals.bt_*` (backtest),
-  `signals.stale_*` (lender disagreement, generosity), `signals.lab_*` (strategy variants), `signals.forced_seller*`
+  `signals.study_*` (the loan study), `signals.stale_*` (lender disagreement, generosity), `signals.lab_*` (strategy variants), `signals.forced_seller*`
   (asset coverage flags), `signals.nbr_*` (neighbours of distress), `signals.lv_*` (loan value estimate), `signals.fv_*` (adjusted NAV per share and its stock test), `signals.pressure_*`
   (loans under pressure). All additive:
   the default strategy tables never change.
@@ -269,8 +278,8 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   shared pieces ($219bn face), median gap 0.6 cents, 82% within 2 cents; 66 differ by 5+ cents and 25 by 10+ (Securonix
   48 at Morgan Stanley / 73 at Blue Owl; CDK Global 52 at Blue Owl / 70 at HPS). A 5-cent gap is on 2% of steady
   pieces and about 40% of troubled or slipping ones. No manager is far from the others on average (all within a cent).
-- Who was right when two managers disagreed (`data/research_scratch/disagree_history.py`, December 2026; a scratch
-  run, not in the system): 177 loans first seen 5-20 cents apart between December 2021 and September 2025, the same
+- Who was right when two managers disagreed (`signals.pressure_disagreement_test`, built by `soi build pressure`;
+  first run as a scratch script in December 2026, the numbers below are from that run): 177 loans first seen 5-20 cents apart between December 2021 and September 2025, the same
   loan a year later on the managers' own later values (a loan that left keeps its last value). By count it is even:
   the lower manager right in 43%, the higher in 43%, in between 14%. By size it is not: the loans ended at 88.9 on
   average against 88.0 (lower) and 95.6 (higher), 23% ended below the lower value, and the higher manager cut 10+
@@ -287,6 +296,15 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   The newest quarter cannot be checked this way (a value has to come back first). Fixing both made the loan model
   rank a little better on unseen quarters (one year 77.6% -> 78.0% of pairs, six months 84.2% -> 85.0%) and left the
   backtest where it was (16 of 16 quarters, +5.03% a quarter).
+- The loan study (`signals/loan_study.py`, `soi build study`, `signals.study_*`; the market page). Unit: one lender's
+  debt in one borrower, $1m+. Bad = valued below 80 cents or half of it not paying; a borrower is bad at 30%+ of the
+  dollars lenders hold. September 2026: of 20,678 loans healthy when first seen 2+ years ago, 43% left at full value,
+  41% are still held healthy, 3.6% went bad within two years (second lien 7.1%, subordinated 10.2%, margin over 9%
+  10.6%, made in 2020-21 7.5-8.6%; best tenth of managers 1.3%, worst tenth 6.2%). Before going bad the value slides
+  from 99 to 89 over two years, then drops 18 cents in a quarter; 77% show a sign two quarters ahead (16% of the
+  quarters of loans that never go bad); 16% give none. After going bad 57% leave at about 53 cents, 12% recover.
+  72% of loan-quarters valued below 80 are still counted as paying. Borrowers going bad: 2.8% a year in 2023-25, 4.5%
+  in 2026 (software 1.4% -> 6.9%). Share of loan dollars valued below 80: 2.0% in September 2025, 3.8% a year later.
 - A borrower row can blend loans that sit very differently. Pluralsight "39 cents" (September 2026) is the senior
   loan from the 2024 restructuring (S+4.50%: 81-89 cents) and the junior all-PIK loan (S+7.50%: 0-5 cents), both
   labelled first lien by every lender. Read a troubled borrower by margin before quoting one number.

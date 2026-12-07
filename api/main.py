@@ -431,6 +431,97 @@ def neighbors():
     }
 
 
+@app.get("/api/pressure")
+def pressure():
+    """Loans under pressure: the borrowers not doing well, every fund that holds them, where managers value the
+    same loan differently, and how past lists turned out."""
+    return {
+        "summary": db.one(
+            """
+            SELECT (SELECT max(period_end) FROM signals.pressure_holders) AS latest_period,
+                   (SELECT count(DISTINCT cik) FROM signals.pressure_holders) AS funds,
+                   (SELECT count(*) FROM signals.pressure_borrowers WHERE status <> 'vehicle') AS borrowers,
+                   (SELECT sum(lent) FROM signals.pressure_borrowers WHERE status <> 'vehicle') AS lent,
+                   (SELECT count(*) FROM signals.pressure_disagreements) AS shared_loans,
+                   (SELECT sum(par) FROM signals.pressure_disagreements) AS shared_face,
+                   (SELECT avg((gap < 0.02)::INT) FROM signals.pressure_disagreements) AS within_2_cents,
+                   (SELECT count(*) FROM signals.pressure_disagreements WHERE gap >= 0.05) AS apart_5,
+                   (SELECT count(*) FROM signals.pressure_disagreements WHERE gap >= 0.10) AS apart_10
+            """
+        ),
+        "groups": db.rows(
+            "SELECT status, count(*) AS borrowers, sum(lent) AS lent, sum(value) AS value FROM signals.pressure_borrowers "
+            "WHERE status <> 'vehicle' GROUP BY 1"
+        ),
+        "borrowers": db.rows(
+            """
+            SELECT borrower_id, borrower, sector, status, lent, value, mark, n_lenders, n_managers, mark_low, mark_high,
+                   bad_share, pik_share, junior_share, margin, chg_2q, chance, n_pressured, traded_holders, signs, what_it_does
+            FROM signals.pressure_borrowers WHERE status IN ('troubled', 'slipping', 'at risk') ORDER BY lent DESC
+            """
+        ),
+        "holders": db.rows(
+            """
+            SELECT h.borrower_id, h.cik, h.lender, h.ticker, h.manager, h.lent, h.mark, h.chg_2q, h.not_paying_share,
+                   h.seniority, h.under_pressure
+            FROM signals.pressure_holders h JOIN signals.pressure_borrowers b USING (borrower_id)
+            WHERE b.status IN ('troubled', 'slipping', 'at risk') ORDER BY h.borrower_id, h.lent DESC
+            """
+        ),
+        "history": db.rows(
+            """
+            SELECT status, sum(borrowers) AS borrowers, sum(borrowers * troubled_within_a_year) / sum(borrowers) AS troubled_within_a_year,
+                   count(*) AS quarters, min(troubled_within_a_year) AS lowest_quarter, max(troubled_within_a_year) AS highest_quarter
+            FROM signals.pressure_history GROUP BY 1
+            """
+        ),
+        "disagreements": db.rows(
+            """
+            SELECT borrower_id, borrower, sector, status, seniority, margin, maturity, n_managers, par, low, low_manager, low_tickers,
+                   low_par, high, high_manager, high_tickers, high_par, gap, high_writedown
+            FROM signals.pressure_disagreements WHERE gap >= 0.03 ORDER BY gap DESC
+            """
+        ),
+        "disagreement_by_status": db.rows(
+            "SELECT status, count(*) AS loans, avg((gap >= 0.05)::INT) AS apart_5 FROM signals.pressure_disagreements GROUP BY 1"
+        ),
+        "test": db.rows("SELECT * FROM signals.pressure_disagreement_test ORDER BY row_order"),
+    }
+
+
+@app.get("/api/market")
+def market():
+    """The private credit market as the filings show it: size and health by quarter, which loans go bad, how early
+    it shows, what happens after, sectors, and which lenders hold the loans under pressure."""
+    facts = {r["key"]: {"value": r["value"], "what": r["what"]} for r in db.rows("SELECT * FROM signals.study_facts")}
+    return {
+        "facts": facts,
+        "quarters": db.rows("SELECT * FROM signals.study_market ORDER BY qtr"),
+        "sector_quarters": db.rows("SELECT sector, qtr, lent, value, below_90, below_80, not_paying FROM signals.study_sector_marks ORDER BY sector, qtr"),
+        "outcomes": db.rows("SELECT * FROM signals.study_outcomes ORDER BY n DESC"),
+        "traits": db.rows("SELECT * FROM signals.study_traits ORDER BY trait_order, value_order"),
+        "path": db.rows("SELECT * FROM signals.study_path ORDER BY k"),
+        "sector_years": db.rows("SELECT * FROM signals.study_sector_years ORDER BY sector, year"),
+        "examples": db.rows("SELECT * FROM signals.study_examples ORDER BY dollars DESC"),
+        "sectors_now": db.rows(
+            """
+            SELECT coalesce(sector, 'Not known') AS sector, count(*) AS borrowers, sum(lent) AS lent, sum(value) / sum(lent) AS value,
+                   coalesce(sum(lent) FILTER (WHERE status = 'troubled'), 0) / sum(lent) AS troubled,
+                   coalesce(sum(lent) FILTER (WHERE status = 'slipping'), 0) / sum(lent) AS slipping,
+                   coalesce(sum(lent) FILTER (WHERE status = 'at risk'), 0) / sum(lent) AS at_risk
+            FROM signals.pressure_borrowers WHERE status <> 'vehicle' GROUP BY 1 ORDER BY 3 DESC
+            """
+        ),
+        "lenders": db.rows(
+            """
+            SELECT cik, lender, ticker, traded, manager, period_end, lent, borrowers, lent_troubled, lent_slipping, lent_at_risk,
+                   share_under_pressure, under_pressure
+            FROM signals.pressure_lenders WHERE lent >= 2e8 ORDER BY share_under_pressure DESC
+            """
+        ),
+    }
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True}

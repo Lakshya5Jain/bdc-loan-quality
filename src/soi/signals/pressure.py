@@ -21,6 +21,7 @@ Tables (all new):
   signals.pressure_disagreements  the same piece of debt (borrower, seniority, margin, maturity) valued differently
                               by two managers on the same date: the lowest and the highest price per dollar of face
   signals.pressure_disagreement_managers  each manager against the others on the pieces they share
+  signals.pressure_disagreement_test  past disagreements of 5-20 cents: where the same loan was valued a year later
   signals.pressure_history    the same sorting applied to past quarters and what happened to each
                               group over the following year (the check that the list means something)
 """
@@ -30,6 +31,8 @@ import math
 import re
 
 import duckdb
+import numpy as np
+import pandas as pd
 
 BAD_MARK = 0.80
 TROUBLED_SHARE = 0.30
@@ -48,6 +51,44 @@ OTHER_PIECE_RE = r"(?i)revolv|delayed.draw|\bddtl\b|credit facility|line of cred
 FOREIGN_RE = (r"(?i)euribor|eurointerbank|sonia|sterling|corra|canad|bbsy|bbsw|bankbill|stibor|stockholm|nibor|norweg|"
               r"saron|swiss|cdor|tokyo|japan|korea|\b(eur|gbp|cad|aud|sek|nok|chf|jpy)\b")
 MAX_AT_RISK_MARK = 1.02          # a loan carried above cost was restructured: its "value" is not a health reading
+
+# What the largest borrowers under pressure do, read by hand in the lenders' filings in December 2026 (a lender's
+# business description or trade name, or the industry heading the loan is printed under). Matched on the start of
+# the borrower's name.
+WHAT_IT_DOES = [
+    ("inovalon", "Health care data and software"),
+    ("snoopy bidco", "Health care provider (the filing gives only the industry)"),
+    ("petvet care", "Veterinary hospital chain"),
+    ("caerus us", "Health care (the filing gives only the industry)"),
+    ("ccblue bidco", "Health care provider (the filing gives only the industry)"),
+    ("pdi ta holdings", "Software for convenience stores and fuel retailers (PDI Technologies)"),
+    ("gs acquisitionco", "Financial reporting software (insightsoftware)"),
+    ("himalaya topco", "Software for health insurers (HealthEdge)"),
+    ("bvi medical", "Eye-surgery products"),
+    ("interdent", "Dental practices"),
+    ("healthcomp", "Health plan administrator"),
+    ("ncws intermediate", "Car wash equipment (National Carwash Solutions)"),
+    ("plaskolite", "Acrylic and polycarbonate sheets"),
+    ("solera", "Vehicle claims software"),
+    ("confine visual", "Software (the filing gives only the industry)"),
+    ("hgh purchaser", "Home plumbing, heating and cooling (Horizon Services)"),
+    ("marcone", "Appliance parts distributor"),
+    ("hirevue", "Video interview software for hiring"),
+    ("symplr software", "Health care compliance software"),
+    ("mandolin technology", "Software (the filing gives only the industry)"),
+    ("central parent", "Software for car dealers (CDK Global)"),
+    ("securonix", "Security software"),
+    ("kaseya", "IT management software"),
+    ("cornerstone ondemand", "Workforce training software"),
+    ("pluralsight", "Online technology training"),
+    ("msm acquisitions", "Digital signage (Spectrio)"),
+]
+
+
+def what_it_does(name: str | None) -> str | None:
+    low = (name or "").lower()
+    return next((text for start, text in WHAT_IT_DOES if low.startswith(start)), None)
+
 
 STATUS_SQL = f"""CASE WHEN bad_share >= {TROUBLED_SHARE} THEN 'troubled'
                      WHEN mark < {SLIPPING_MARK} OR chg_2q <= {SLIPPING_CUT} THEN 'slipping'
@@ -90,7 +131,7 @@ def signs(row: dict) -> str:
     if margin is not None and margin >= 0.075:
         out.append(f"margin {margin * 100:.1f}%")
     if row.get("n_pressured", 0) >= 1:
-        out.append(f"{int(row['n_pressured'])} holder{'s' if row['n_pressured'] > 1 else ''} under pressure")
+        out.append(f"{int(row['n_pressured'])} holder{'s' if row['n_pressured'] > 1 else ''} near its borrowing limit".replace("holders near its", "holders near their"))
     return "; ".join(out)
 
 
@@ -121,6 +162,91 @@ def _aggregate(where: str, chance_fit: str | None = None, by_quarter: bool = Tru
         LEFT JOIN signals.bdc_manager g ON g.cik = x.cik
         WHERE {where}
         {group}"""
+
+
+def _tranche_sql(where_now: str) -> str:
+    """Term-loan lines in dollars carried near face, one row per manager and piece of debt (see build_pressure)."""
+    return f"""
+        SELECT q.borrower_id, q.seniority, round(q.spread * 2000) / 2000 AS margin, date_trunc('month', q.maturity) AS maturity,
+               coalesce(g.manager, q.cik::VARCHAR) AS manager, q.period_end, q.principal AS par, q.fair_value AS value, q.cost,
+               q.fair_value / q.principal AS price
+        FROM signals.loan_clean q LEFT JOIN signals.bdc_manager g ON g.cik = q.cik
+        WHERE q.is_debt AND q.data_ok AND q.seniority IS NOT NULL AND q.spread IS NOT NULL AND q.principal >= 1e6
+          AND q.fair_value IS NOT NULL AND q.cost IS NOT NULL AND q.fair_value / q.principal BETWEEN 0 AND 1.05
+          AND NOT regexp_matches(coalesce(q.rate_index, '') || ' ' || q.identifier, '{FOREIGN_RE}')
+          AND NOT regexp_matches(q.identifier, '{OTHER_PIECE_RE}') {where_now}"""
+
+
+def disagreement_test(con: duckdb.DuckDBPyConnection, horizon: int = 4) -> pd.DataFrame:
+    """Every past quarter: the same piece of debt valued 5-20 cents apart by two managers (the rules of
+    signals.pressure_disagreements; the widest pair in the first quarter the gap reached 5 cents), and where the
+    same loan was valued `horizon` quarters later: at that date, or the last time the manager showed it on the way.
+    A manager whose own lines of one loan are 15+ cents apart in a quarter is left out (not one loan)."""
+    qtr = "last_day(date_trunc('quarter', period_end) + INTERVAL 2 MONTH)"
+    con.execute(f"CREATE OR REPLACE TEMP TABLE dt_ln AS SELECT *, {qtr} AS qtr FROM ({_tranche_sql('')})")
+    con.execute("""CREATE OR REPLACE TEMP TABLE dt_odd AS
+                   SELECT borrower_id, seniority, margin, manager, qtr FROM dt_ln GROUP BY ALL HAVING max(price) - min(price) > 0.15""")
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE dt_tr AS
+        SELECT borrower_id, seniority, margin, maturity, manager, period_end, qtr, sum(par) AS par, sum(value) / sum(par) AS price
+        FROM dt_ln WHERE cost / par BETWEEN {NEAR_FACE[0]} AND {NEAR_FACE[1]}
+          AND (borrower_id, seniority, margin, manager, qtr) NOT IN (SELECT * FROM dt_odd)
+        GROUP BY ALL HAVING sum(par) >= {MIN_COMPARED}""")
+    pairs = con.execute("""
+        SELECT a.borrower_id, a.seniority, a.margin, a.qtr, a.manager AS lo, b.manager AS hi, a.price AS lo_p, b.price AS hi_p,
+               a.par AS lo_par, b.par AS hi_par, b.price - a.price AS gap, any_value(n.borrower_name) AS borrower
+        FROM dt_tr a JOIN dt_tr b ON b.borrower_id = a.borrower_id AND b.seniority = a.seniority AND b.margin = a.margin
+             AND b.manager <> a.manager AND abs(date_diff('day', a.period_end, b.period_end)) <= 31
+             AND (a.maturity IS NULL OR b.maturity IS NULL OR abs(date_diff('day', a.maturity, b.maturity)) <= 45)
+             AND (b.price > a.price OR b.price = a.price AND b.manager > a.manager)
+        LEFT JOIN (SELECT borrower_id, any_value(borrower_name) AS borrower_name FROM signals.loan_clean GROUP BY 1) n
+             ON n.borrower_id = a.borrower_id
+        GROUP BY ALL""").df()
+    pairs = pairs[~pairs.borrower.fillna("").map(lambda t: bool(VEHICLE_RE.search(t)))]
+    pairs["qtr"] = pd.to_datetime(pairs.qtr)
+    same = con.execute("""SELECT borrower_id, seniority, margin, manager, qtr, sum(value) / sum(par) AS price FROM dt_ln
+                          WHERE (borrower_id, seniority, margin, manager, qtr) NOT IN (SELECT * FROM dt_odd) GROUP BY ALL""").df()
+    same["qtr"] = pd.to_datetime(same.qtr)
+    price = same.set_index(["borrower_id", "seniority", "margin", "manager", "qtr"]).price.to_dict()
+    last_q = pairs.qtr.max()
+
+    def later(r, who: str) -> float:
+        for j in range(horizon, 0, -1):
+            v = price.get((r.borrower_id, r.seniority, r.margin, who, r.qtr + pd.offsets.QuarterEnd(j)))
+            if v is not None:
+                return v
+        return np.nan
+
+    def follow(rows: pd.DataFrame) -> pd.DataFrame:
+        f = rows[rows.qtr + pd.offsets.QuarterEnd(horizon) <= last_q].copy()
+        f["lo_later"] = [later(r, r.lo) for r in f.itertuples()]
+        f["hi_later"] = [later(r, r.hi) for r in f.itertuples()]
+        w_lo, w_hi = f.lo_par.where(f.lo_later.notna(), 0), f.hi_par.where(f.hi_later.notna(), 0)
+        f["later"] = (f.lo_later.fillna(0) * w_lo + f.hi_later.fillna(0) * w_hi) / (w_lo + w_hi).replace(0, np.nan)
+        return f.dropna(subset=["later"])
+
+    key = ["borrower_id", "seniority", "margin"]
+    apart = pairs[pairs.gap >= 0.05].sort_values(["qtr", "gap"], ascending=[True, False]).drop_duplicates(key)
+    f = follow(apart)
+    f = f[f.gap < 0.20]                 # wider gaps are mostly different pieces of debt
+    third = f.gap / 3
+    f["call"] = np.select([f.later <= f.lo_p + third, f.later >= f.hi_p - third], ["lower", "higher"], "between")
+    widest = pairs.groupby(key + ["qtr"]).gap.transform("max")
+    agreed = follow(pairs[widest < 0.02].sort_values("qtr").drop_duplicates(key))
+    agreed_cut = float(((agreed.hi_later - agreed.hi_p) <= -0.10).mean()) if len(agreed) else np.nan
+
+    def row(order: int, label: str, g: pd.DataFrame) -> tuple:
+        hi_move = g.hi_later - g.hi_p
+        return (order, label, len(g), g.borrower_id.nunique(), g.lo_p.mean(), g.hi_p.mean(), g.later.mean(), (g.call == "lower").mean(),
+                (g.call == "between").mean(), (g.call == "higher").mean(), (g.later < g.lo_p - 0.02).mean(), hi_move.mean(),
+                (g.lo_later - g.lo_p).mean(), (hi_move <= -0.10).mean(), len(agreed), agreed_cut)
+
+    rows = [row(0, "All, 5-20 cents apart", f), row(1, "5-10 cents apart", f[f.gap < 0.10]), row(2, "10-20 cents apart", f[f.gap >= 0.10])]
+    for i, (y, g) in enumerate(f.groupby(f.qtr.dt.year)):
+        if len(g) >= 10:
+            rows.append(row(10 + i, f"First seen in {y}", g))
+    return pd.DataFrame(rows, columns=["row_order", "cases", "n", "borrowers", "lower", "higher", "later", "lower_right", "between", "higher_right",
+                                       "ended_below_lower", "higher_moved", "lower_moved", "higher_cut_10", "agreed_n", "agreed_cut_10"])
 
 
 def build_pressure(con: duckdb.DuckDBPyConnection, log=print) -> str:
@@ -173,6 +299,7 @@ def build_pressure(con: duckdb.DuckDBPyConnection, log=print) -> str:
     b["is_vehicle"] = b["borrower"].fillna("").map(lambda s: bool(VEHICLE_RE.search(s)))
     b.loc[b["is_vehicle"], "status"] = "vehicle"
     b["signs"] = [signs(r) for r in b.to_dict("records")]
+    b["what_it_does"] = b["borrower"].map(what_it_does)
     con.register("pb_frame", b)
     con.execute("CREATE OR REPLACE TABLE signals.pressure_borrowers AS SELECT * FROM pb_frame")
     con.unregister("pb_frame")
@@ -239,6 +366,11 @@ def build_pressure(con: duckdb.DuckDBPyConnection, log=print) -> str:
         SELECT manager, count(*) AS comparisons, count(DISTINCT borrower_id) AS borrowers, count(DISTINCT other) AS other_managers,
                sum(w * diff) / sum(w) AS avg_gap, avg((diff >= 0.05)::INT) AS higher_share, avg((diff <= -0.05)::INT) AS lower_share
         FROM s GROUP BY 1""")
+    # ---- past disagreements: where the same loan was valued a year later
+    test = disagreement_test(con)
+    con.register("dt_frame", test)
+    con.execute("CREATE OR REPLACE TABLE signals.pressure_disagreement_test AS SELECT * FROM dt_frame")
+    con.unregister("dt_frame")
     # ---- the same sorting on past quarters, and the year that followed. Only chances from a fit that had not seen
     #      the outcome are used; a past quarter with none has nobody "at risk"
     con.execute(f"""

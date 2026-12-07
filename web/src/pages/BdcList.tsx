@@ -42,8 +42,8 @@ export default function BdcList() {
   ]
   return (
     <div>
-      <PageHeader eyebrow="Universe" title="All BDCs" lede="Every BDC in the SEC data, public and private, with its latest trusted quarter. Private BDCs do not trade but lend to the same borrowers, so their marks are a second opinion on the public ones." />
-      <Explain><p><b>How to read this.</b> <b>Strategy</b> is the default strategy's current call for liquid public names (long, short, or its rank in the middle). <b>Data check</b> is our loan total divided by the total the BDC reported; near 1.00 is right, and quarters outside 0.90 to 1.10 are excluded from every score. Sort any column by clicking its header.</p></Explain>
+      <PageHeader eyebrow="Look up" title="Every fund" lede="Every BDC in the SEC data, listed and private, with its latest trusted quarter. Private BDCs do not trade but lend to the same borrowers, so their values are a second opinion on the listed ones. Click a fund to see its loans." />
+      <Explain><p><b>How to read this.</b> <b>Strategy</b> is the <Link to="/long-short">long / short</Link> call for liquid listed names (long, short, or its rank in the middle). <b>Data check</b> is our loan total divided by the total the BDC reported; near 1.00 is right, and quarters outside 0.90 to 1.10 are excluded from every score. Sort any column by clicking its header.</p></Explain>
       <div className="controls">
         <input placeholder="filter name / ticker" value={q} onChange={(e) => setQ(e.target.value)} />
         <label><input type="checkbox" checked={publicOnly} onChange={(e) => setPublicOnly(e.target.checked)} /> public only</label>

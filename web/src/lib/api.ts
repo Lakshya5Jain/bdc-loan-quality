@@ -128,6 +128,8 @@ async function staticGet<T>(url: string): Promise<T> {
   if (a === 'stale-marks') return load<T>('/stale-marks.json')
   if (a === 'lab') return load<T>('/lab.json')
   if (a === 'neighbors') return load<T>('/neighbors.json')
+  if (a === 'pressure') return load<T>('/pressure.json')
+  if (a === 'market') return load<T>('/market.json')
   if (a === 'health') return { ok: true } as T
   if (a === 'insights' && b) return load<T>(`/insights/${b}.json`)
 

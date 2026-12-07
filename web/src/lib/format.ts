@@ -44,3 +44,29 @@ export const industryLabel = (v: string | null | undefined): string => {
   t = t.replace(/(Sector|Industry)?Member$/, '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
   return titleCase(t.trim())
 }
+
+/** A value as cents on the dollar: 0.864 -> "86". */
+export const cents = (v: number | null | undefined) => (v == null ? '' : `${Math.round(v * 100)}`)
+/** Dollars in the unit that reads best: $2.6bn, $704m. */
+export const usd = (v: number | null | undefined) =>
+  v == null ? '' : Math.abs(v) >= 1e9 ? `$${(v / 1e9).toFixed(1)}bn` : `$${Math.round(v / 1e6).toLocaleString()}m`
+/** A change in value, in cents: -0.052 -> "-5". */
+export const centsChange = (v: number | null | undefined) => {
+  if (v == null) return ''
+  const r = Math.round(v * 100)
+  return r > 0 ? `+${r}` : `${r}`
+}
+/** Manager keys are lower-case first words of fund names; a few need spelling out. */
+const MANAGER: Record<string, string> = {
+  nmf: 'New Mountain (NMF SLF)', john: 'John Hancock Comvest', senior: 'Senior Credit Investments', capital: 'Capital Southwest',
+  aps: 'APS', oha: 'OHA', ab: 'AB', 'fs kkr': 'FS KKR', hps: 'HPS', msd: 'MSD', ccs: 'CCS IX', scp: 'SCP', cifc: 'CIFC', pimco: 'PIMCO',
+  advanced: 'Advanced Flower', blackrock: 'BlackRock', triplepoint: 'TriplePoint', great: 'Great Elm', stepstone: 'StepStone',
+  pennantpark: 'PennantPark', whitehorse: 'WhiteHorse', oxford: 'Oxford Square', 'franklin bsp': 'Franklin BSP', kayne: 'Kayne Anderson',
+  bain: 'Bain Capital', goldman: 'Goldman Sachs', churchill: 'Nuveen Churchill', silver: 'Silver Point', overland: 'Overland Advantage',
+  willow: 'Willow Tree', midcap: 'MidCap', agl: 'AGL', gladstone: 'Gladstone', first: 'First Eagle', chicago: 'Chicago Atlantic',
+}
+export const managerName = (m: string | null | undefined) => (m ? MANAGER[m] ?? titleCase(m) : '')
+export const quarterLabel = (d: string) => {
+  const [y, m] = d.split('-')
+  return `Q${Math.ceil(Number(m) / 3)} ${y.slice(2)}`
+}

@@ -11,7 +11,7 @@ export default function Borrowers() {
   const { data, error, loading } = useApi<Row[]>(`/api/borrowers?q=${encodeURIComponent(term)}&limit=${term ? 50 : 100}`)
   return (
     <div>
-      <PageHeader eyebrow="Explore" title="Borrowers" lede="The private companies the BDCs lend to. Many are held by several lenders at once, and each lender marks its slice on its own, so a borrower's page shows where the lenders agree and where they do not." />
+      <PageHeader eyebrow="Look up" title="Borrowers" lede="The private companies the BDCs lend to. Many are held by several lenders at once, and each lender marks its slice on its own, so a borrower's page shows where the lenders agree and where they do not." />
       <Explain><p><b>How to read this.</b> Search a company, or start from the list below of the borrowers held by the most BDCs. On a borrower's page, the marks table shows every lender's fair value over cost by quarter; the bottom row is the gap between the highest and lowest mark. A lender far above the others is either better informed or late.</p></Explain>
       <form className="controls" onSubmit={(e) => { e.preventDefault(); setTerm(q.trim()) }}>
         <input placeholder="company name, e.g. integrity marketing" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 320 }} />

@@ -810,3 +810,33 @@ def test_misread_values_are_flagged_and_carry_no_mark(con):
             WINDOW w AS (PARTITION BY loan_id ORDER BY period_end))
         WHERE mark < 0.5 AND before >= 0.85 AND after >= 0.85 AND cost >= 1e6 AND cost_after BETWEEN 0.75 * cost AND 1.33 * cost""").fetchone()[0]
     assert dips == 0
+
+
+def test_loan_study_tables(con):
+    if not table_exists(con, "signals", "study_facts"):
+        pytest.skip("`soi build study` has not been run")
+    f = dict(con.execute("SELECT key, value FROM signals.study_facts").fetchall())
+    for key in ("bad_2y", "ever_bad", "sign_2q_before", "sign_never_bad", "no_warning", "after_bad_left", "after_bad_recovered",
+                "below_80_still_paying", "bad_rate_newest_year", "bad_rate_before"):
+        assert 0 < f[key] < 1, key
+    assert f["bad_2y"] <= f["ever_bad"] and f["sign_2q_before"] > 2 * f["sign_never_bad"]      # the sign is a real warning
+    assert abs(f["after_bad_left"] + f["after_bad_recovered"] + f["after_bad_still_bad"] - 1) < 1e-9
+    q = con.execute("SELECT qtr, funds, lent, value, below_90, below_80, not_paying FROM signals.study_market ORDER BY qtr").fetchall()
+    assert len(q) >= 12 and all(0.9 < r[3] < 1.02 and r[4] >= r[5] >= 0 and 0 <= r[6] < 0.2 for r in q)
+    assert abs(con.execute("SELECT sum(share) FROM signals.study_outcomes").fetchone()[0] - 1) < 1e-9
+    path = dict(con.execute("SELECT k, value FROM signals.study_path").fetchall())
+    assert path[-8] > path[-1] > path[0] and min(path) == -8 and max(path) >= 4               # a slide, then a drop
+    liens = dict(con.execute("SELECT value, bad_2y FROM signals.study_traits WHERE trait = 'Seniority'").fetchall())
+    assert liens["First lien"] < liens["Second lien"]
+    years = con.execute("SELECT count(DISTINCT year), min(rate_a_year), max(rate_a_year) FROM signals.study_sector_years WHERE sector = 'All sectors'").fetchone()
+    assert years[0] >= 3 and 0 < years[1] <= years[2] < 0.3
+    assert con.execute("SELECT count(*) FROM signals.study_examples WHERE value_when_bad IS NULL").fetchone()[0] == 0
+
+
+def test_disagreement_test_table(con):
+    rows = con.execute("SELECT cases, n, lower_right + between + higher_right, lower, later, higher, higher_cut_10, agreed_cut_10 "
+                       "FROM signals.pressure_disagreement_test ORDER BY row_order").fetchall()
+    assert rows[0][0].startswith("All") and rows[0][1] >= 100
+    for _, n, total, low, later, high, cut, agreed in rows:
+        assert abs(total - 1) < 1e-9 and low < high and 0 < later < 1.05
+    assert rows[0][6] > 2 * rows[0][7]            # the higher manager cuts far more often than where managers agree
