@@ -4,7 +4,18 @@ Tracks every business development company (BDC) portfolio loan quarter over quar
 SEC's XBRL schedule-of-investments data, rolls loan deterioration up to a BDC-level quality
 picture, and overlays stock price and NAV to find shorts and longs.
 
-**Live site:** see the Vercel deployment linked from this repo's About section.
+**Live site:** https://bdc-loan-quality.vercel.app
+
+## What the site shows
+
+- **Overview**: the elevator version, with the main findings and their limits.
+- **Loans under pressure**: the borrowers lenders are marking down or that have stopped paying, every fund that
+  holds them, where two managers value the same loan differently, and how past lists turned out.
+- **Private credit market**: how the market is holding up, which loans go bad and how early it shows, sectors,
+  who holds the loans under pressure, and the funds that have had to sell.
+- **Long / short pitch**: own the BDCs with the healthiest loan books and short the sickest, in names large
+  enough to trade, after costs, with the weak spots stated.
+- Look-up pages for every fund, borrower and loan, and a methods page.
 
 ## What it does
 
@@ -22,7 +33,7 @@ picture, and overlays stock price and NAV to find shorts and longs.
 ## Stack
 
 - Python 3.12 via `uv`; package in `src/soi`, CLI entry `soi`.
-- DuckDB single file at `data/soi.duckdb` (gitignored, about 2.7 GB with raw tables).
+- DuckDB single file at `data/soi.duckdb` (gitignored, about 12 GB with raw tables).
 - FastAPI in `api/` for local use; React + Vite + TypeScript in `web/`.
 - Public site is a static export on Vercel (no server; see below).
 
@@ -44,7 +55,8 @@ uv run ruff check src api tests
 ## Publishing the site
 
 The public site has no backend. `uv run soi export-static` writes every API response the UI
-needs as JSON under `web/public/data/` (about 6,700 files, 625 MB raw, 100 MB gzipped).
+needs as JSON under `web/public/data/` (about 7,100 files, 1.9 GB raw). `uv run soi export-pdf` then adds a PDF
+of the overview and of each section (the site must be running locally).
 Because Vercel's Hobby plan caps CLI uploads at 100 MB, the tree is not uploaded with the app:
 it is published as a `data.tar.gz` asset on the GitHub release tagged `data`, and the Vercel
 build downloads and unpacks it (`web/scripts/fetch-data.sh`) before `vite build`.

@@ -188,8 +188,8 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   (`/loans-under-pressure`: `/api/pressure`), `Market.tsx` (`/market`: `/api/market`) and `web/src/pages/LongShort.tsx`
   (`/long-short`, the hedge fund pitch: `/api/strategy`, `/api/lab`). The home page is the overview: a cover note
   ("The short version": six findings with their figures read from the tables, and what the site cannot tell), the
-  three section cards and where the numbers come from; the user decided against a named borrower write-up. The pitch
-  (page and overview) leads with the version a fund can trade, the user's choice on 7 December 2026: best fifth long,
+  three section cards and where the numbers come from. The pitch
+  (page and overview) leads with the version a fund can trade (since 7 December 2026): best fifth long,
   worst fifth short among names trading $2m+ a day (`floor_2m` in `signals.lab_variant_*`, today's book in
   `signals.lab_book_tradable`), after 0.8% a quarter of trading cost and 1-5% a year of borrow: +3.7% a quarter, up in
   12 of 16 quarters, about 15% a year before fund fees, Sharpe 1.8, worst quarter -3.3%, 3 to 7 stocks a side, and it

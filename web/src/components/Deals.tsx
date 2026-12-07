@@ -66,7 +66,7 @@ export default function Deals({ deals, test, nearNow }: { deals: Deal[]; test: D
         </div>
       </div>
       <p className="note">
-        {other?.seller_names === 'BKCC, OBDE, LRFC' && <>The three sellers with room to spare (BKCC in 2023, OBDE in 2024, LRFC in 2025) each merged into a larger fund run by the same manager: a tidy-up, not a rescue. </>}
+        {other?.seller_names === 'BKCC, OBDE, LRFC' && <>The three sellers with room to spare (BKCC in 2023, OBDE in 2024, LRFC in 2025) each merged into a larger fund run by the same manager. </>}
         {nearNow.length > 0 && <>Listed funds close to the limit in their newest report and not in a deal: {nearNow.map((n) => `${n.ticker} (${n.coverage.toFixed(2)})`).join(', ')}. That is where a fund stands, not a forecast. </>}
         Seven listed sales is every case since 2023 and still a small number; reports of the same fund are not independent; and the list of deals is kept by hand from filings and news, so one may be missing.
       </p>

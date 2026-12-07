@@ -254,7 +254,7 @@ export default function Market() {
 
       <Section title="How to read these numbers">
         <div className="prose">
-          <p><b>The unit</b> is one lender's debt in one borrower, $1m or more, with all its pieces added up. <b>Value</b> is the lender's own estimate divided by what it lent. Filings carry no sale prices, so a loan that leaves a book is read at its last value.</p>
+          <p><b>The unit</b> is one lender's debt in one borrower, $1m or more, with all its pieces added up. <b>Value</b> is the lender's own estimate divided by what it lent. Filings carry no sale prices, so a loan that leaves a book is read at its last value. The latest quarter here counts the reports dated in that quarter; the overview and the list count each fund's newest report, so their totals are a little higher.</p>
           <p><b>A check from outside.</b> Cedarpool, a research firm, read the same {quarterLabel(now.qtr)} filings on its own (162 funds) and reported 3.91% of debt valued below 80 cents, 7.40% below 90 and an average value of 97.56 cents (<a href="https://alternativecreditinvestor.com/2026/11/24/pik-falls-for-bdc-debt-as-more-loans-slip-below-90c/" target="_blank" rel="noreferrer">Alternative Credit Investor, 24 November 2026</a>). The figures on this page, from {now.funds} funds: {pct(now.below_80, 2)}, {pct(now.below_90, 2)} and {(now.value * 100).toFixed(2)}.</p>
           <p><b>What this cannot see.</b> These are the loans held by funds that file with the SEC as BDCs, a large and growing part of private credit but not all of it. The history starts in late 2022: one credit cycle, of which {year} is the first hard year. <Link to="/methods">How it is built</Link> has the detail.</p>
         </div>

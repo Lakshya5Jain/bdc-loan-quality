@@ -18,7 +18,7 @@ import './styles.css'
 
 // addresses of the earlier site, sent to the section that replaced them
 const MOVED: Record<string, string> = {
-  results: '/long-short', book: '/long-short', screener: '/long-short', validation: '/long-short',
+  overview: '/', results: '/long-short', book: '/long-short', screener: '/long-short', validation: '/long-short',
   insights: '/loans-under-pressure', 'stale-marks': '/loans-under-pressure', neighbors: '/loans-under-pressure',
   vintages: '/market', sectors: '/market', scorecards: '/market', data: '/methods', status: '/methods',
 }
