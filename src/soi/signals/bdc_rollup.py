@@ -25,23 +25,51 @@ SCORE_COMPONENTS = [
 ]
 
 
+# A debt value that falls below half of cost for one quarter and is back at 85+ the next, at about the same cost,
+# is a misread fact and not a mark: a value fact missing from the data set and read as a dash (Ares, September 2022),
+# or two schedule rows under one label, where the value of one lands on the cost of the other (Blackstone Private
+# Credit's Alera Group, December 2025). A real collapse is followed by a restructuring: the cost falls too.
+MISREAD_BELOW = 0.5
+MISREAD_BACK_AT = 0.85
+MISREAD_COST_BAND = (0.75, 1.33)
+
+
 def build_loan_quarter(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(
         f"""
         CREATE OR REPLACE TABLE signals.loan_quarter AS
-        WITH h AS (
-            SELECT lh.*, {BUCKET_SQL} AS mark_bucket,
+        WITH h0 AS (
+            SELECT lh.*,
                    r.coverage,
                    (r.coverage BETWEEN 0.9 AND 1.1 OR r.override_note IS NOT NULL) AS data_ok
             FROM core.loan_history lh
             LEFT JOIN core.reconciliation r ON r.cik = lh.cik AND r.period_end = lh.period_end
                  AND r.adsh = lh.adsh
         ),
+        g AS (
+            SELECT h0.*,
+                   coalesce(is_debt AND mark < {MISREAD_BELOW} AND lead(mark) OVER lw >= {MISREAD_BACK_AT}
+                            AND coalesce(lag(mark) OVER lw, 1) >= {MISREAD_BACK_AT}
+                            AND lead(cost) OVER lw BETWEEN {MISREAD_COST_BAND[0]} * cost AND {MISREAD_COST_BAND[1]} * cost,
+                            FALSE) AS value_misread
+            FROM h0
+            WINDOW lw AS (PARTITION BY loan_id ORDER BY period_end)
+        ),
+        h AS (      -- a misread value is no value: the row keeps its cost and has no mark that quarter
+            SELECT * REPLACE (CASE WHEN value_misread THEN NULL ELSE fair_value END AS fair_value,
+                              CASE WHEN value_misread THEN NULL ELSE mark END AS mark,
+                              CASE WHEN value_misread THEN NULL ELSE fv_to_principal END AS fv_to_principal),
+                   CASE WHEN value_misread THEN fair_value END AS fair_value_filed
+            FROM g
+        ),
+        b AS (SELECT h.*, {BUCKET_SQL} AS mark_bucket FROM h),
         w AS (
-            SELECT h.*,
+            SELECT b.*,
                    lag(period_end) OVER lw AS prev_period,
-                   lag(mark) OVER lw AS prev_mark,
-                   lag(mark_bucket) OVER lw AS prev_bucket,
+                   -- the quarter after a misread value is compared with the quarter before it
+                   coalesce(lag(mark) OVER lw, CASE WHEN lag(value_misread) OVER lw THEN lag(mark, 2) OVER lw END) AS prev_mark,
+                   coalesce(lag(mark_bucket) OVER lw,
+                            CASE WHEN lag(value_misread) OVER lw THEN lag(mark_bucket, 2) OVER lw END) AS prev_bucket,
                    lag(nonaccrual_flag) OVER lw AS prev_nonaccrual,
                    lag(pik_flag) OVER lw AS prev_pik,
                    lag(pik_rate) OVER lw AS prev_pik_rate,
@@ -49,10 +77,11 @@ def build_loan_quarter(con: duckdb.DuckDBPyConnection) -> None:
                    lag(rate) OVER lw AS prev_rate,
                    lag(maturity) OVER lw AS prev_maturity,
                    lag(cost) OVER lw AS prev_cost,
-                   lag(fair_value) OVER lw AS prev_fair_value,
+                   coalesce(lag(fair_value) OVER lw,
+                            CASE WHEN lag(value_misread) OVER lw THEN lag(fair_value, 2) OVER lw END) AS prev_fair_value,
                    lag(instrument_type) OVER lw AS prev_instrument_type,
                    row_number() OVER lw AS obs_n
-            FROM h
+            FROM b
             WINDOW lw AS (PARTITION BY loan_id ORDER BY period_end)
         )
         SELECT *,

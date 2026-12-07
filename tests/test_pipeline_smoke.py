@@ -778,3 +778,35 @@ def test_loans_under_pressure_tables(con):
     # a manager is compared with itself nowhere, and the two sides of every comparison cancel out
     net = con.execute("SELECT abs(sum(comparisons * (higher_share - lower_share))) FROM signals.pressure_disagreement_managers").fetchone()[0]
     assert net < 1e-6
+
+
+def test_holdings_of_cut_filings_come_from_the_filing(con):
+    """The bulk file cuts holding texts at 255 characters and merges the rows that share them."""
+    if not table_exists(con, "raw", "direct_preferred") or con.execute("SELECT count(*) FROM raw.direct_preferred").fetchone()[0] == 0:
+        pytest.skip("`soi edgar --cut` has not been run")
+    left = con.execute(
+        "SELECT count(*) FROM raw.num WHERE source_file <> 'edgar_direct' AND segments LIKE '%InvestmentIdentifierAxis(%' "
+        "AND adsh IN (SELECT adsh FROM raw.direct_preferred)").fetchone()[0]
+    assert left == 0
+    twice = con.execute("SELECT count(*) FROM (SELECT adsh FROM raw.sub GROUP BY 1 HAVING count(*) > 1)").fetchone()[0]
+    assert twice == 0
+    # Goldman Sachs Private Credit, September 2024: the $175m NCWS loan once carried the $0.95m value of its undrawn line
+    cost, fv = con.execute(
+        "SELECT cost, fair_value FROM core.holdings WHERE cik = 1920145 AND period_end = DATE '2024-09-30' "
+        "AND identifier LIKE '%NCWS%' ORDER BY cost DESC LIMIT 1").fetchone()
+    assert cost == pytest.approx(175.051e6) and fv == pytest.approx(171.356e6)
+
+
+def test_misread_values_are_flagged_and_carry_no_mark(con):
+    n, flagged, with_mark = con.execute(
+        "SELECT count(*), count(*) FILTER (WHERE value_misread), count(*) FILTER (WHERE value_misread AND (mark IS NOT NULL "
+        "OR fair_value IS NOT NULL OR fair_value_filed IS NULL)) FROM signals.loan_quarter").fetchone()
+    assert with_mark == 0 and 0 < flagged < 0.001 * n
+    # no debt value is left that collapses for one quarter and is back the next at about the same cost
+    dips = con.execute("""
+        SELECT count(*) FROM (
+            SELECT mark, cost, lag(mark) OVER w AS before, lead(mark) OVER w AS after, lead(cost) OVER w AS cost_after
+            FROM signals.loan_quarter WHERE is_debt AND mark IS NOT NULL
+            WINDOW w AS (PARTITION BY loan_id ORDER BY period_end))
+        WHERE mark < 0.5 AND before >= 0.85 AND after >= 0.85 AND cost >= 1e6 AND cost_after BETWEEN 0.75 * cost AND 1.33 * cost""").fetchone()[0]
+    assert dips == 0

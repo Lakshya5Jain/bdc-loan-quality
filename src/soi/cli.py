@@ -32,15 +32,20 @@ def ingest(
 def edgar(
     since: str | None = typer.Option(None, help="Reports filed after this date (default: the newest filing in the bulk data)"),
     ticker: list[str] | None = typer.Option(None, help="Only these tickers"),
+    cut: bool = typer.Option(False, help="Instead: read again the filings whose holding texts the bulk file cut at 255 characters"),
+    redo: bool = typer.Option(False, help="With --cut: also the filings already done"),
 ):
     """Read 10-Q / 10-K filings straight from EDGAR when the SEC's monthly data set is not out yet."""
     import datetime as dt
 
     from soi.db import db
-    from soi.ingest.edgar_direct import ingest_direct
+    from soi.ingest.edgar_direct import ingest_direct, reread_cut
     from soi.ingest.reference import build_reference
 
     with db() as con:
+        if cut:
+            typer.echo(reread_cut(con, redo=redo, log=typer.echo))
+            return
         ciks = None
         if ticker:
             ciks = [r[0] for r in con.execute(

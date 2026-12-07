@@ -17,6 +17,7 @@ Note: the project directory name ends with a trailing space
 uv run soi ingest --all            # download + load all SEC BDC bulk zips
 uv run soi ingest --since 2025q3   # only files at/after that name
 uv run soi edgar                   # read 10-Q / 10-K filings straight from EDGAR when the SEC's monthly file is not out yet
+uv run soi edgar --cut             # after loading bulk files: holdings of filings whose texts the bulk file cut, from the filing itself
 uv run soi build holdings|loans|signals|screen|all
 uv run soi prices                  # yfinance for public tickers, Tiingo for merged-away ones, + market.nav
 uv run soi ixfootnotes --since 2026-06-30   # footnote links from the filings (non-accrual, PIK)
@@ -45,12 +46,24 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
 - The monthly file with a quarter's reports appears weeks after they are filed (`2026_11` was still missing on
   6 December 2026). `soi edgar` (`ingest/edgar_direct.py`) reads each new filing's XBRL instance (`*_htm.xml`) into
   `raw.sub/num/txt` rows laid out like the bulk file, `source_file = 'edgar_direct'`; the bulk loader removes them when
-  a file holding the same filing is loaded. It reproduces the bulk conventions (checked on June 2026 reports in both
+  a file holding the same filing is loaded (except the holding rows of a filing with cut texts, next point). It reproduces the bulk conventions (checked on June 2026 reports in both
   forms: every row and value for OCSL, BXSL, OBDC, GBDC, MAIN, KBDC, HRZN): dates as the nearest month end, period
   length in quarters (a month is 0), per-share units as `USD`, values to four decimals, accents stripped and every
   other non-ASCII character dropped from a holding's text (an en dash leaves two spaces), footnotes joined by ` | `.
   Where the bulk file is worse the filing wins: the bulk cuts long holding texts off (this is what merges GSBD's
   rows) and doubles quotes; the direct rows do neither, and a figure printed twice keeps the footnotes of both places.
+- The bulk file cuts a holding's text at 255 characters of the page's own writing ("&" counts as "&amp;", so the
+  cut leaves 251-255). Schedule rows that share their first 255 characters become one holding with the cost of one
+  row and the value of another: Goldman Sachs Private Credit's $175m NCWS loan carried the $0.95m value of its
+  undrawn line in September 2024 and read as a collapse and a recovery. `soi edgar --cut` (`reread_cut`) reads such
+  filings again (5+ holdings at 251+ characters) and takes every holding row (`InvestmentIdentifierAxis` in
+  `segments`) from the filing; all other rows stay as the bulk file has them, because where a filing states a figure
+  twice the two sources can pick differently (a NAV per share in one case). `raw.direct_preferred` lists the filings:
+  373 of 50 funds (Goldman's funds, Varagon, Silver Point, Audax, Trinity, PennantPark, Crescent, Fidus, ...). The
+  bulk loader keeps the filing's holding rows when a bulk file arrives later or is loaded again. Run it after every
+  bulk load. For these filings the detail within 0.5% of the reported total went from 66% to 81%, within 3% from 88%
+  to 96%; no other filing changed. Matching cut texts one by one against the filing's texts was tried first and
+  counted 1,500 holdings twice (GSBD came out 2% above its total): replace the holdings as a whole.
 - Per-holding facts carry `InvestmentIdentifierAxis(us-gaap/YYYY)=<free text>()` in `segments`.
   Numeric tags in `num.tsv`; dates (maturity, acquisition) in `txt.tsv`.
 - Non-accrual / PIK / amendment info is in the `footnote` column of `num.tsv`.
@@ -196,7 +209,7 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   `core.borrower_industry` (the industry lenders write in the description, one sector per borrower, shared by all its
   lenders), `core.loan_seniority` (description, else another manager's label at the same margin, else assumed first
   lien where the fund's own totals by type are 90%+ first lien: Blackstone, HPS), `core.loan_flags_clean`, and the
-  view `signals.loan_clean`. September 2026: 8,520 names -> 7,969 borrowers; industry on 80% of loan
+  view `signals.loan_clean`. September 2026: 8,520 names -> 7,967 borrowers; industry on 80% of loan
   dollars (was 1%); seniority on 97% (was 73%). `signals/loan_value.py` reads `signals.loan_clean` when it exists.
 - A flag on nearly every loan of a fund is a misread note or column label, not a fact: AGL Private Credit Income
   showed all 61 loans as non-accrual in June 2026 (valued at 100), StepStone Private Credit 99% as PIK (a
@@ -215,14 +228,14 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
 - The loans the model misses (dropped ten points while in its safer half: 17% of drops) are valued at par, first
   lien, cash-pay, low margin and widely held; software is twice its share. Two signs from the rest of the borrower's
   capital were added as the test model `capital` (some lender values some of its debt lower, any seniority; its
-  equity carried below cost): pair accuracy +0.3 points at one year (better in 5 of 7 quarters) and +0.4 at six
-  months (8 of 11). Not yet the main model.
+  equity carried below cost): pair accuracy +0.4 points at six months (better in 8 of 11 quarters) and -0.1 at one
+  year (3 of 7) once the misread values were out of the data (it was +0.3 before). Not the main model.
 - Loans under pressure (`signals/pressure.py`, `signals.pressure_borrowers / _holders / _lenders / _history /
   _disagreements / _disagreement_managers`): one row
   per borrower from each lender's newest report. Troubled = 30%+ of what lenders hold is below 80 cents or not paying;
   slipping = below 90 on average or down 5+ cents in six months; at risk = still 90+ (and not above 102) with a 15%+
   model chance of a ten-cent cut. Loan funds, JVs and CLOs are set aside as `vehicle`. September 2026: 527 troubled
-  ($22bn), 322 slipping ($18bn), 121 at risk ($9bn). The same sorting on seven past quarters: 40% of slipping and 29%
+  ($22bn), 319 slipping ($18bn), 121 at risk ($9bn). The same sorting on seven past quarters: 41% of slipping and 28%
   of at-risk borrowers were troubled within a year, against 3% of steady ones, in every quarter
   (`pressure_history`; only chances from fits that had not seen the outcome). A lender is "under pressure" when
   `signals.forced_seller` flags it; nothing shows that such lenders sell.
@@ -257,19 +270,23 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   48 at Morgan Stanley / 73 at Blue Owl; CDK Global 52 at Blue Owl / 70 at HPS). A 5-cent gap is on 2% of steady
   pieces and about 40% of troubled or slipping ones. No manager is far from the others on average (all within a cent).
 - Who was right when two managers disagreed (`data/research_scratch/disagree_history.py`, December 2026; a scratch
-  run, not in the system): 172 loans first seen 5-20 cents apart between December 2021 and September 2025, the same
+  run, not in the system): 177 loans first seen 5-20 cents apart between December 2021 and September 2025, the same
   loan a year later on the managers' own later values (a loan that left keeps its last value). By count it is even:
-  the lower manager right in 43%, the higher in 44%, in between 13%. By size it is not: the loans ended at 88.8 on
-  average against 88.1 (lower) and 95.6 (higher), 23% ended below the lower value, and the higher manager cut 10+
-  cents in 15% of cases against 2% where managers agreed (11% against 2% for loans it valued 97+). 10-20 cents apart
-  (26 loans): lower right 58%, higher 19%. Not stable by year: the lower was right in 31% of the 2022 cases, 34% of
-  2023, 75% of 2024, 61% of 2025. Gaps of 20+ cents were mostly misread data or different pieces and are left out.
-- Misread values: a loan's value falls to near zero for one quarter and is back the next (793 loan-quarters with
-  value / cost below 0.5 between quarters at 85+; NCWS at Goldman Sachs Private Credit: $174m, $0.95m, $168m). Mostly
-  Goldman's funds; the cause is not traced (a guess: the loan and its undrawn line share one cut-off text). They are
-  still in `signals.loan_quarter`, so they make false "troubled, then recovered" borrowers and false drops among the
-  loan model's outcomes. A test on past quarters must set them aside; in the newest quarter they cannot be told from
-  a real collapse (23 lines, $97m, fell from 85+ to below 50 in September 2026).
+  the lower manager right in 43%, the higher in 43%, in between 14%. By size it is not: the loans ended at 88.9 on
+  average against 88.0 (lower) and 95.6 (higher), 23% ended below the lower value, and the higher manager cut 10+
+  cents in 14% of cases against 2% where managers agreed (10% against 2% for loans it valued 97+); its value fell
+  more than the lower manager's in 12 of 12 quarters. 10-20 cents apart (27 loans): lower right 56%, higher 19%.
+  Not stable by year: the lower was right in 31% of the 2022 cases, 35% of 2023, 76% of 2024, 56% of 2025. Gaps of
+  20+ cents (11 loans) are mostly different pieces and are left out.
+- Misread values that are not cut texts: a value fact missing from the data, which the dash rule reads as zero
+  (Ares, September 2022), or two rows under one label (Blackstone Private Credit's Alera Group, December 2025).
+  `signals.loan_quarter.value_misread` marks a debt value below half of cost for one quarter, with 85+ before (or
+  no quarter before) and after and the cost about unchanged (a real collapse is followed by a restructuring: the
+  cost falls). Such a row has no `fair_value` / `mark` that quarter (`fair_value_filed` keeps the number) and the
+  quarter after is compared with the quarter before. 120 loan-quarters ($0.9bn), after the cut texts were fixed.
+  The newest quarter cannot be checked this way (a value has to come back first). Fixing both made the loan model
+  rank a little better on unseen quarters (one year 77.6% -> 78.0% of pairs, six months 84.2% -> 85.0%) and left the
+  backtest where it was (16 of 16 quarters, +5.03% a quarter).
 - A borrower row can blend loans that sit very differently. Pluralsight "39 cents" (September 2026) is the senior
   loan from the 2024 restructuring (S+4.50%: 81-89 cents) and the junior all-PIK loan (S+7.50%: 0-5 cents), both
   labelled first lien by every lender. Read a troubled borrower by margin before quoting one number.

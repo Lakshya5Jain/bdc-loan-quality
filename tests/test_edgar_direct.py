@@ -107,3 +107,116 @@ def test_urls():
         "https://www.sec.gov/Archives/edgar/data/1414932/000141493226000023/ocsl-20260930_htm.xml"
     assert ed.inline_url(1414932, "0001414932-26-000023", "ocsl-20260930.htm").endswith(
         "/ix?doc=/Archives/edgar/data/1414932/000141493226000023/ocsl-20260930.htm")
+
+
+# ---- filings whose holding texts the bulk file cut at 255 characters ---------------------------------
+
+def _raw_db():
+    import duckdb
+
+    from soi.db import RAW_DDL, SCHEMAS
+    con = duckdb.connect(":memory:")
+    for s in SCHEMAS:
+        con.execute(f"CREATE SCHEMA IF NOT EXISTS {s}")
+    con.execute(RAW_DDL)
+    return con
+
+
+def _add_num(con, adsh, source, texts, assets=None):
+    for i, t in enumerate(texts):
+        con.execute("INSERT INTO raw.num (adsh, tag, version, ddate, qtrs, uom, segments, dimn, value, source_file) VALUES "
+                    "(?, 'InvestmentOwnedAtFairValue', 'us-gaap/2024', DATE '2024-09-30', 0, 'USD', ?, 1, ?, ?)",
+                    [adsh, f"InvestmentIdentifierAxis(us-gaap/2024)={t}();", 1000.0 + i, source])
+    if assets is not None:
+        con.execute("INSERT INTO raw.num (adsh, tag, version, ddate, qtrs, uom, segments, dimn, value, source_file) VALUES "
+                    "(?, 'Assets', 'us-gaap/2024', DATE '2024-09-30', 0, 'USD', NULL, 0, ?, ?)", [adsh, assets, source])
+
+
+def _add_filing(con, adsh, source, texts, assets=None):
+    con.execute("INSERT INTO raw.sub (adsh, cik, name, form, period, filed, instance, source_file) VALUES "
+                "(?, 1, 'FUND', '10-Q', DATE '2024-09-30', DATE '2024-11-10', 'fund-20240930_htm.xml', ?)", [adsh, source])
+    _add_num(con, adsh, source, texts, assets)
+
+
+def _texts(con, adsh, source):
+    return sorted(ed.holding_text(r[0]) for r in con.execute(
+        "SELECT segments FROM raw.num WHERE adsh = ? AND source_file = ? AND segments IS NOT NULL", [adsh, source]).fetchall())
+
+
+def _assets(con, adsh):
+    return con.execute("SELECT value, source_file FROM raw.num WHERE adsh = ? AND tag = 'Assets'", [adsh]).fetchall()
+
+
+LONG = [f"Borrower {i} " + "x" * 300 + f" tranche {i}" for i in range(6)]
+SHORT = [f"Borrower {i}, First lien" for i in range(6)]
+BULK = "2026_11_bdc.zip"
+
+
+def _as_bulk(texts):
+    return sorted({t[:255] for t in texts})
+
+
+def test_filings_with_cut_texts_are_found():
+    con = _raw_db()
+    _add_filing(con, "cut", BULK, _as_bulk(LONG))
+    _add_filing(con, "cut_with_ampersands", BULK, [t[:ed.CUT_ZONE] for t in LONG])      # "&amp;" counted, "&" kept
+    _add_filing(con, "short", BULK, SHORT)
+    _add_filing(con, "direct", ed.SOURCE, LONG)
+    found = ed.cut_filings(con)
+    assert sorted(f["adsh"] for f in found) == ["cut", "cut_with_ampersands"]
+    assert found[0]["n_cut"] == 6 and found[0]["primary"] == "fund-20240930.htm"
+
+
+def test_the_holdings_of_a_cut_filing_come_from_the_filing_and_nothing_else_does():
+    con = _raw_db()
+    head = "Fund Debt Investments " + "z" * 240
+    full = [head + " Maturity 12/31/29", head + " Maturity 12/31/29 One", head + " Maturity 12/31/29 Two"] + LONG[:5] + SHORT
+    _add_filing(con, "f", BULK, _as_bulk(full), assets=500.0)
+    seg = "InvestmentIdentifierAxis(us-gaap/2024)={}();"
+    num = [("f", "InvestmentOwnedAtFairValue", "us-gaap/2024", "2024-09-30", 0, "USD", seg.format(t), 1, 5.0, None, 0) for t in full]
+    num.append(("f", "Assets", "us-gaap/2024", "2024-09-30", 0, "USD", None, 0, 501.0, None, 0))     # the direct read differs here
+    ok, _ = ed.use_filing_holdings(con, "f", num, [], n_cut=6)
+    assert ok
+    assert _texts(con, "f", ed.SOURCE) == sorted(full)            # three rows where the bulk file had one
+    assert _texts(con, "f", BULK) == []
+    assert _assets(con, "f") == [(500.0, BULK)]
+    assert con.execute("SELECT adsh, replaced_source, n_cut FROM raw.direct_preferred").fetchall() == [("f", BULK, 6)]
+    assert ed.cut_filings(con) == [] and [f["adsh"] for f in ed.cut_filings(con, redo=True)] == ["f"]
+    # doing it again changes nothing
+    assert ed.use_filing_holdings(con, "f", num, [], n_cut=6)[0]
+    assert _texts(con, "f", ed.SOURCE) == sorted(full)
+
+
+def test_a_direct_read_that_lists_far_fewer_holdings_is_refused():
+    con = _raw_db()
+    _add_filing(con, "f", BULK, _as_bulk(LONG + SHORT), assets=500.0)
+    seg = "InvestmentIdentifierAxis(us-gaap/2024)={}();"
+    few = [("f", "InvestmentOwnedAtFairValue", "us-gaap/2024", "2024-09-30", 0, "USD", seg.format(t), 1, 5.0, None, 0) for t in LONG[:3]]
+    ok, why = ed.use_filing_holdings(con, "f", few, [], n_cut=6)
+    assert not ok and "3 holdings in the filing, 12 in the raw tables" in why
+    assert _texts(con, "f", BULK) == sorted(_as_bulk(LONG + SHORT)) and _texts(con, "f", ed.SOURCE) == []
+
+
+def test_a_filing_held_twice_keeps_the_bulk_rows_but_the_holdings_of_a_cut_filing_stay_the_filings_own():
+    con = _raw_db()
+    for adsh, texts in (("whole", SHORT), ("cut", LONG + SHORT)):
+        _add_filing(con, adsh, ed.SOURCE, texts, assets=501.0)
+        _add_filing(con, adsh, BULK, _as_bulk(texts), assets=500.0)
+    assert ed.drop_superseded(con) == 2
+    assert _texts(con, "whole", ed.SOURCE) == [] and _texts(con, "whole", BULK) == sorted(SHORT)
+    assert _texts(con, "cut", ed.SOURCE) == sorted(LONG + SHORT) and _texts(con, "cut", BULK) == []
+    assert _assets(con, "whole") == [(500.0, BULK)] and _assets(con, "cut") == [(500.0, BULK)]
+    assert con.execute("SELECT adsh, source_file FROM raw.sub ORDER BY 1").fetchall() == [("cut", BULK), ("whole", BULK)]
+    assert con.execute("SELECT adsh, replaced_source, n_cut FROM raw.direct_preferred").fetchall() == [("cut", BULK, 6)]
+    # the bulk file is loaded again and brings its holding rows back: they go again
+    _add_num(con, "cut", BULK, _as_bulk(LONG + SHORT))
+    assert ed.drop_superseded(con) == 0
+    assert _texts(con, "cut", BULK) == [] and _texts(con, "cut", ed.SOURCE) == sorted(LONG + SHORT)
+
+
+def test_holding_text_and_the_supplemental_taxonomy():
+    assert ed.holding_text("InvestmentIdentifierAxis(us-gaap/2024)=Acme, Inc. (dba Acme) Term Loan();OtherAxis(x)=YMember(x);") == "Acme, Inc. (dba Acme) Term Loan"
+    assert ed.holding_text("OtherAxis(x)=YMember(x);") == "" and ed.holding_text(None) == ""
+    assert ed._version("http://fasb.org/us-gaap-sup/2022q3", "0001-23-000001") == "us-gaap-sup/2022q3"
+    assert ed._version("http://fasb.org/us-gaap/2024", "0001-23-000001") == "us-gaap/2024"
+    assert ed._version("http://www.fund.com/20240930", "0001-23-000001") == "0001-23-000001"

@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS raw.loaded_files (
     loaded_at   TIMESTAMP DEFAULT now(),
     n_sub INTEGER, n_num INTEGER, n_txt INTEGER, n_tag INTEGER
 );
+CREATE TABLE IF NOT EXISTS raw.direct_preferred (     -- filings whose own rows replace the bulk rows (cut texts)
+    adsh VARCHAR PRIMARY KEY, replaced_source VARCHAR, n_cut INTEGER, loaded_at TIMESTAMP DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS raw.sub (
     adsh VARCHAR, cik BIGINT, name VARCHAR, countryba VARCHAR, stprba VARCHAR, cityba VARCHAR,
     zipba VARCHAR, bas1 VARCHAR, bas2 VARCHAR, baph VARCHAR, countryma VARCHAR, stprma VARCHAR,

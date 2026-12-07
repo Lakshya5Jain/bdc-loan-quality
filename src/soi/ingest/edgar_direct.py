@@ -18,7 +18,9 @@ Where the bulk data set is worse than the filing, the filing wins: a holding's t
 and a figure printed twice keeps the footnotes of both places.
 
 When a bulk file that holds the same filing is loaded later, the direct rows are removed
-(`drop_superseded`, called by the bulk loader).
+(`drop_superseded`, called by the bulk loader), except the holding rows of a filing whose holding texts
+the bulk file cut at 255 characters: there the filing's holding rows stay (`reread_cut` does the same
+for older filings).
 """
 from __future__ import annotations
 
@@ -43,7 +45,7 @@ XBRLDI = "http://xbrl.org/2006/xbrldi"
 LINK = "http://www.xbrl.org/2003/linkbase"
 XLINK = "http://www.w3.org/1999/xlink"
 XSI_NIL = "{http://www.w3.org/2001/XMLSchema-instance}nil"
-STANDARD_NS = re.compile(r"^https?://(?:fasb\.org|xbrl\.sec\.gov|xbrl\.fasb\.org)/([a-z0-9-]+)/(\d{4})(?:-\d\d-\d\d)?$")
+STANDARD_NS = re.compile(r"^https?://(?:fasb\.org|xbrl\.sec\.gov|xbrl\.fasb\.org)/([a-z0-9-]+)/(\d{4}(?:q\d)?)(?:-\d\d-\d\d)?$")
 PAUSE = 0.15                      # seconds between requests (EDGAR allows ten a second)
 TEXT_LIMIT = 4000                 # characters of a text fact kept (the full length goes to txtlen)
 _TAGS = re.compile(r"<[^>]+>")
@@ -241,6 +243,25 @@ def download_instance(client: httpx.Client, f: dict) -> Path:
     return path
 
 
+def _insert_rows(con: duckdb.DuckDBPyConnection, num: list[tuple], txt: list[tuple]) -> None:
+    if num:
+        frame = pd.DataFrame(num, columns=["adsh", "tag", "version", "ddate", "qtrs", "uom", "segments", "dimn", "value",
+                                           "footnote", "footlen"])
+        con.register("edgar_num", frame)
+        con.execute(
+            "INSERT INTO raw.num (adsh, tag, version, ddate, qtrs, uom, segments, dimn, value, footnote, footlen, source_file) "
+            f"SELECT adsh, tag, version, ddate::DATE, qtrs, uom, segments, dimn, value, footnote, footlen, '{SOURCE}' FROM edgar_num")
+        con.unregister("edgar_num")
+    if txt:
+        frame = pd.DataFrame(txt, columns=["adsh", "tag", "version", "ddate", "qtrs", "segments", "dimn", "value", "txtlen",
+                                           "footnote", "footlen"])
+        con.register("edgar_txt", frame)
+        con.execute(
+            "INSERT INTO raw.txt (adsh, tag, version, ddate, qtrs, segments, dimn, value, txtlen, footnote, footlen, source_file) "
+            f"SELECT adsh, tag, version, ddate::DATE, qtrs, segments, dimn, value, txtlen, footnote, footlen, '{SOURCE}' FROM edgar_txt")
+        con.unregister("edgar_txt")
+
+
 def load_filing(con: duckdb.DuckDBPyConnection, f: dict, num: list[tuple], txt: list[tuple], doc: dict[str, str]) -> None:
     adsh = f["adsh"]
     con.execute("BEGIN")
@@ -254,37 +275,155 @@ def load_filing(con: duckdb.DuckDBPyConnection, f: dict, num: list[tuple], txt: 
             [adsh, f["cik"], f["name"], f.get("fye"), f["form"], f["period"], fy, doc.get("DocumentFiscalPeriodFocus"),
              f["filed"], f["accepted"], f"{Path(f['primary']).stem}_htm.xml", inline_url(f["cik"], adsh, f["primary"]), SOURCE],
         )
-        if num:
-            frame = pd.DataFrame(num, columns=["adsh", "tag", "version", "ddate", "qtrs", "uom", "segments", "dimn", "value",
-                                               "footnote", "footlen"])
-            con.register("edgar_num", frame)
-            con.execute(
-                "INSERT INTO raw.num (adsh, tag, version, ddate, qtrs, uom, segments, dimn, value, footnote, footlen, source_file) "
-                f"SELECT adsh, tag, version, ddate::DATE, qtrs, uom, segments, dimn, value, footnote, footlen, '{SOURCE}' FROM edgar_num")
-            con.unregister("edgar_num")
-        if txt:
-            frame = pd.DataFrame(txt, columns=["adsh", "tag", "version", "ddate", "qtrs", "segments", "dimn", "value", "txtlen",
-                                               "footnote", "footlen"])
-            con.register("edgar_txt", frame)
-            con.execute(
-                "INSERT INTO raw.txt (adsh, tag, version, ddate, qtrs, segments, dimn, value, txtlen, footnote, footlen, source_file) "
-                f"SELECT adsh, tag, version, ddate::DATE, qtrs, segments, dimn, value, txtlen, footnote, footlen, '{SOURCE}' FROM edgar_txt")
-            con.unregister("edgar_txt")
+        _insert_rows(con, num, txt)
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
         raise
 
 
+# The bulk file cuts a holding's text at 255 characters (of the text as the page writes it: with "&" as "&amp;" the
+# cut leaves 251 to 255). Rows of the schedule that share their first 255 characters become one holding there, with
+# the cost of one row and the value of another (Goldman Sachs Private Credit, September 2024: a $175m loan with the
+# $0.95m value of its undrawn line). The filing's own text is complete, so in such a filing every holding row comes
+# from the filing and everything else stays as the bulk file has it (where a filing states a figure twice the two
+# sources may pick differently, so the other rows are not touched). Matching the cut texts one by one against the
+# filing's was tried first and counted 1,500 holdings twice.
+CUT_ZONE = 251
+MIN_CUT = 5
+HOLDING = "%InvestmentIdentifierAxis(%"
+_IDENT_SQL = "regexp_extract(segments, 'InvestmentIdentifierAxis\\([^)]*\\)=(.*?)\\(\\)(?:;|$)', 1)"
+_IDENT_RE = re.compile(r"InvestmentIdentifierAxis\([^)]*\)=(.*?)\(\)(?:;|$)")
+_PREFERRED_DDL = ("CREATE TABLE IF NOT EXISTS raw.direct_preferred (adsh VARCHAR PRIMARY KEY, replaced_source VARCHAR, "
+                  "n_cut INTEGER, loaded_at TIMESTAMP DEFAULT now())")
+
+
+def holding_text(segments: str | None) -> str:
+    m = _IDENT_RE.search(segments or "")
+    return m.group(1) if m else ""
+
+
+def holding_rows(rows: list[tuple], segments_at: int) -> list[tuple]:
+    """The rows of a direct read that describe a holding of the schedule."""
+    return [r for r in rows if "InvestmentIdentifierAxis(" in (r[segments_at] or "")]
+
+
+def _cut_counts(con: duckdb.DuckDBPyConnection, adsh: list[str] | None = None) -> dict[str, int]:
+    """Bulk filings -> how many of their holdings' texts are as long as the cut leaves them."""
+    only = "AND adsh IN (SELECT unnest(?))" if adsh is not None else ""
+    rows = con.execute(f"""
+        SELECT adsh, count(DISTINCT ident) FROM (
+            SELECT adsh, {_IDENT_SQL} AS ident FROM raw.num
+            WHERE source_file <> ? AND tag IN ('InvestmentOwnedAtFairValue', 'InvestmentOwnedAtCost')
+              AND segments LIKE '{HOLDING}' {only})
+        WHERE length(ident) >= {CUT_ZONE} GROUP BY 1""", [SOURCE] + ([adsh] if adsh is not None else [])).fetchall()
+    return {a: int(n) for a, n in rows}
+
+
+def cut_filings(con: duckdb.DuckDBPyConnection, redo: bool = False) -> list[dict]:
+    """Bulk filings in which at least MIN_CUT holdings' texts reach the cut, oldest first. A filing whose holdings
+    already come from the filing has no bulk holding rows left and is not listed, unless `redo`."""
+    con.execute(_PREFERRED_DDL)
+    cut = {a: n for a, n in _cut_counts(con).items() if n >= MIN_CUT}
+    if redo:
+        for a, n in con.execute("SELECT adsh, n_cut FROM raw.direct_preferred").fetchall():
+            cut.setdefault(a, n)
+    out = []
+    for r in con.execute(
+            "SELECT adsh, cik, name, form, period::VARCHAR, filed::VARCHAR, accepted, instance, fye, source_file FROM raw.sub "
+            "WHERE source_file <> ? AND instance IS NOT NULL AND adsh IN (SELECT unnest(?)) ORDER BY filed, adsh",
+            [SOURCE, list(cut)]).fetchall():
+        f = dict(zip(["adsh", "cik", "name", "form", "period", "filed", "accepted", "instance", "fye", "bulk_file"], r))
+        f["primary"] = f["instance"].replace("_htm.xml", ".htm")
+        f["n_cut"] = cut[f["adsh"]]
+        out.append(f)
+    return out
+
+
+def _holdings_listed(con: duckdb.DuckDBPyConnection, adsh: str, mine: bool) -> int:
+    return con.execute(
+        f"SELECT count(DISTINCT {_IDENT_SQL}) FROM raw.num WHERE adsh = ? AND source_file {'=' if mine else '<>'} ? "
+        f"AND tag = 'InvestmentOwnedAtFairValue' AND segments LIKE '{HOLDING}'", [adsh, SOURCE]).fetchone()[0]
+
+
+def _remember(con: duckdb.DuckDBPyConnection, adsh: str, n_cut: int) -> None:
+    old = con.execute("SELECT min(source_file) FROM raw.sub WHERE adsh = ? AND source_file <> ?", [adsh, SOURCE]).fetchone()[0]
+    con.execute("INSERT OR REPLACE INTO raw.direct_preferred (adsh, replaced_source, n_cut) VALUES (?, ?, ?)", [adsh, old, n_cut])
+
+
+def use_filing_holdings(con: duckdb.DuckDBPyConnection, adsh: str, num: list[tuple], txt: list[tuple], n_cut: int) -> tuple[bool, str]:
+    """Put the filing's own holding rows in place of the bulk holding rows of one filing. Refused when the direct read
+    lists clearly fewer holdings than the raw tables do now (it would lose rows)."""
+    num_h, txt_h = holding_rows(num, 6), holding_rows(txt, 5)
+    mine = len({holding_text(r[6]) for r in num_h if r[1] == "InvestmentOwnedAtFairValue"})
+    before = max(_holdings_listed(con, adsh, False), _holdings_listed(con, adsh, True))
+    why = f"{mine:,} holdings in the filing, {before:,} in the raw tables before"
+    if mine == 0 or mine < 0.9 * before:
+        return False, why
+    con.execute("BEGIN")
+    try:
+        for t in ("num", "txt"):
+            con.execute(f"DELETE FROM raw.{t} WHERE adsh = ? AND (source_file = ? OR segments LIKE '{HOLDING}')", [adsh, SOURCE])
+        _insert_rows(con, num_h, txt_h)
+        _remember(con, adsh, n_cut)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return True, why
+
+
+def reread_cut(con: duckdb.DuckDBPyConnection, keep_files: bool = False, redo: bool = False, limit: int | None = None,
+               log=print) -> str:
+    """Read again, from EDGAR, every bulk filing whose holding texts were cut off, and take its holding rows from
+    the filing. raw.direct_preferred remembers which filings, so that loading a bulk file again does not undo it
+    (`drop_superseded`)."""
+    todo = cut_filings(con, redo=redo)[:limit]
+    done = skipped = failed = 0
+    with _client() as client:
+        for f in todo:
+            try:
+                path = download_instance(client, f)
+                num, txt, _ = parse_instance(path, f["adsh"])
+                ok, why = use_filing_holdings(con, f["adsh"], num, txt, f["n_cut"])
+                done, skipped = done + ok, skipped + (not ok)
+                log(f"  {f['name'][:40]:40s} {f['form']:5s} {f['period']}: {'holdings from the filing' if ok else 'kept the bulk rows'} ({why})")
+                if not keep_files:
+                    path.unlink(missing_ok=True)
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                log(f"  {f['name'][:40]:40s} {f['adsh']}: failed ({str(e)[:100]})")
+    n = con.execute("SELECT count(*) FROM raw.direct_preferred").fetchone()[0]
+    return (f"cut texts: {done} filing(s) now take their holdings from the filing, {skipped} left as they were, "
+            f"{failed} failed; {n} in total")
+
+
 def drop_superseded(con: duckdb.DuckDBPyConnection) -> int:
-    """Remove direct rows of filings that a bulk file now holds."""
-    adsh = [r[0] for r in con.execute(
+    """A filing held twice (read from EDGAR, then loaded with a bulk file) keeps the bulk rows. Where the bulk file
+    cut holding texts, the filing's own holding rows stay in place of the bulk holding rows. A bulk file loaded
+    again brings its holding rows back: they are removed again for the filings in raw.direct_preferred."""
+    con.execute(_PREFERRED_DDL)
+    twice = [r[0] for r in con.execute(
         "SELECT DISTINCT adsh FROM raw.sub WHERE source_file = ? AND adsh IN "
         "(SELECT adsh FROM raw.sub WHERE source_file <> ?)", [SOURCE, SOURCE]).fetchall()]
-    for a in adsh:
-        for t in ("sub", "num", "txt"):
-            con.execute(f"DELETE FROM raw.{t} WHERE adsh = ? AND source_file = ?", [a, SOURCE])
-    return len(adsh)
+    cut = _cut_counts(con, twice) if twice else {}
+    for a in twice:
+        keep = cut.get(a, 0) >= MIN_CUT and _holdings_listed(con, a, True) >= 0.9 * _holdings_listed(con, a, False)
+        if keep:
+            for t in ("num", "txt"):
+                con.execute(f"DELETE FROM raw.{t} WHERE adsh = ? AND source_file <> ? AND segments LIKE '{HOLDING}'", [a, SOURCE])
+                con.execute(f"DELETE FROM raw.{t} WHERE adsh = ? AND source_file = ? AND coalesce(segments, '') NOT LIKE '{HOLDING}'",
+                            [a, SOURCE])
+            _remember(con, a, cut[a])
+        else:
+            for t in ("num", "txt"):
+                con.execute(f"DELETE FROM raw.{t} WHERE adsh = ? AND source_file = ?", [a, SOURCE])
+        con.execute("DELETE FROM raw.sub WHERE adsh = ? AND source_file = ?", [a, SOURCE])
+    for (a,) in con.execute("SELECT adsh FROM raw.direct_preferred").fetchall():
+        if a not in twice and _holdings_listed(con, a, True) and _holdings_listed(con, a, False):
+            for t in ("num", "txt"):
+                con.execute(f"DELETE FROM raw.{t} WHERE adsh = ? AND source_file <> ? AND segments LIKE '{HOLDING}'", [a, SOURCE])
+    return len(twice)
 
 
 def ingest_direct(con: duckdb.DuckDBPyConnection, since: dt.date | None = None, ciks: list[int] | None = None,
