@@ -89,6 +89,7 @@ export default function Pressure() {
       <Explain>
         <p><b>The three groups.</b> <Pill s="troubled" /> 30% or more of what lenders hold is valued below 80 cents on the dollar, or is not paying. <Pill s="slipping" /> valued below 90 cents on average, or cut 5 cents or more in six months. <Pill s="at risk" /> still valued at 90 or more, but our model gives a 15% or greater chance of a 10-cent cut within a year.</p>
         <p><b>Value</b> is what the lenders carry the debt at, in cents for every dollar they lent. It is their own estimate: private loans do not trade.</p>
+        <p><b>What it is for.</b> A fund that buys troubled loans can see which companies are in trouble and who holds the debt. A lender can see how other managers value a loan it also holds. An investor in a BDC can see what sits in its book.</p>
       </Explain>
 
       <Section title="Does the list mean anything?">
@@ -183,7 +184,7 @@ export default function Pressure() {
 
       <Section title="Where lenders disagree" meta={`${s.shared_loans.toLocaleString()} loans held by two or more managers · ${usd(s.shared_face)}`}>
         <div className="prose">
-          <p>Many loans are held by several managers at once, and each values its piece on its own. Here only the same loan is compared: same borrower, same seniority, same margin, same report date, at least $5m each, on value per dollar of face amount.</p>
+          <p>Many loans are held by several managers at once, and each values its piece on its own. Here only the same loan is compared: same borrower, same seniority, same margin, same report date, at least $5m each, on value per dollar of face amount. A gap is a warning for whoever holds the higher value: "At stake" is what that manager would have to write off if it used the lower one.</p>
         </div>
         <div className="findings">
           <div className="finding"><div className="v">{pct(s.within_2_cents, 0)}</div><div className="t">of shared loans are valued within 2 cents of each other. Mostly, managers agree.</div></div>
