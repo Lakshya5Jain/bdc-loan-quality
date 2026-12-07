@@ -26,7 +26,8 @@ trading under $1m / $1m-$5m / over $5m a day, pro-rated to the holding period.
 Tables: signals.lab_risk_wf (walk-forward loan score roll-up per BDC-quarter), signals.lab_universe
 (bt_event_universe plus the extra inputs and their peer percentiles), signals.lab_variant_periods,
 signals.lab_variant_summary, signals.lab_signal_periods, signals.lab_signal_summary,
-signals.lab_book_largecap (today's book at the $5m floor), signals.lab_book_5 (today's ranking on
+signals.lab_book_largecap (today's book at the $5m floor), signals.lab_book_tradable (the same at $2m),
+signals.lab_book_5 (today's ranking on
 the five-input score).
 """
 from __future__ import annotations
@@ -408,25 +409,26 @@ def build_strategy_lab(con: duckdb.DuckDBPyConnection, log=print) -> str:
 
 
 def _live_books(con: duckdb.DuckDBPyConnection) -> None:
-    """Today's book at the $5m floor, and today's ranking on the five-input score, both from the
-    existing live ranking plus current liquidity and generosity."""
-    con.execute(
-        f"""
-        CREATE OR REPLACE TABLE signals.lab_book_largecap AS
-        WITH px AS (
-            SELECT ticker, median(close * volume) AS dollar_vol
-            FROM market.prices WHERE date > current_date - INTERVAL 180 DAY GROUP BY 1
-        ),
-        big AS (
-            SELECT s.*, px.dollar_vol, rank() OVER (ORDER BY s.health DESC) AS rank_lc, count(*) OVER () AS n_lc
-            FROM signals.strategy_latest s JOIN px USING (ticker)
-            WHERE px.dollar_vol >= {FLOORS[3]}
+    """Today's book at the $5m floor and at the $2m floor (the names a fund can trade: the pitch page), and today's
+    ranking on the five-input score, all from the existing live ranking plus current liquidity and generosity."""
+    for table, floor in (("lab_book_largecap", FLOORS[3]), ("lab_book_tradable", FLOORS[2])):
+        con.execute(
+            f"""
+            CREATE OR REPLACE TABLE signals.{table} AS
+            WITH px AS (
+                SELECT ticker, median(close * volume) AS dollar_vol
+                FROM market.prices WHERE date > current_date - INTERVAL 180 DAY GROUP BY 1
+            ),
+            big AS (
+                SELECT s.*, px.dollar_vol, rank() OVER (ORDER BY s.health DESC) AS rank_lc, count(*) OVER () AS n_lc
+                FROM signals.strategy_latest s JOIN px USING (ticker)
+                WHERE px.dollar_vol >= {floor}
+            )
+            SELECT *, CASE WHEN rank_lc <= greatest(2, floor(n_lc * {DEFAULT_SIDE_FRACTION})) THEN 'long'
+                           WHEN rank_lc > n_lc - greatest(2, floor(n_lc * {DEFAULT_SIDE_FRACTION})) THEN 'short' END AS side_lc
+            FROM big ORDER BY rank_lc
+            """
         )
-        SELECT *, CASE WHEN rank_lc <= greatest(2, floor(n_lc * {DEFAULT_SIDE_FRACTION})) THEN 'long'
-                       WHEN rank_lc > n_lc - greatest(2, floor(n_lc * {DEFAULT_SIDE_FRACTION})) THEN 'short' END AS side_lc
-        FROM big ORDER BY rank_lc
-        """
-    )
     con.execute(
         f"""
         CREATE OR REPLACE TABLE signals.lab_book_5 AS

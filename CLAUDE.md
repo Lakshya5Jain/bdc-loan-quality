@@ -189,8 +189,13 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   (`/long-short`, the hedge fund pitch: `/api/strategy`, `/api/lab`). The home page is the overview: a cover note
   ("The short version": six findings with their figures read from the tables, and what the site cannot tell), the
   three section cards and where the numbers come from; the user decided against a named borrower write-up. The pitch
-  is shown after costs first (+1.9% a quarter, 14 of 16 quarters; +3.7% in names trading $2m+ a day); the 16 of 16
-  before costs is explained, not led with. The overview and the three sections have a "Download PDF" button
+  (page and overview) leads with the version a fund can trade, the user's choice on 7 December 2026: best fifth long,
+  worst fifth short among names trading $2m+ a day (`floor_2m` in `signals.lab_variant_*`, today's book in
+  `signals.lab_book_tradable`), after 0.8% a quarter of trading cost and 1-5% a year of borrow: +3.7% a quarter, up in
+  12 of 16 quarters, about 15% a year before fund fees, Sharpe 1.8, worst quarter -3.3%, 3 to 7 stocks a side, and it
+  lost money in two of the last three quarters (-2.5%, -3.3%, +0.9%). The every-name result (16 of 16 before costs,
+  +1.9% after) is shown as the flattering version, not the headline. The page computes the yearly figures from
+  `lab.periods`. The overview and the three sections have a "Download PDF" button
   (`PdfButton` in `components/Page.tsx`): the file from `soi export-pdf` (`web/public/data/pdf/<name>.pdf`, part of the
   data bundle) when it exists, else the browser's print dialog; `@media print` in `styles.css` lays every page out
   for A4 (no navigation, tables in full, charts scaled). Checked at 360-1440 px with a temporary page that loads each

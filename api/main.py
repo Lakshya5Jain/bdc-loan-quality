@@ -407,6 +407,8 @@ def lab():
         "periods": db.rows("SELECT * FROM signals.lab_variant_periods ORDER BY variant, qtr"),
         "signals": db.rows("SELECT * FROM signals.lab_signal_summary ORDER BY ic_tstat DESC"),
         "book_largecap": db.rows(f"SELECT {LAB_BOOK_COLS}, dollar_vol, rank_lc, n_lc, side_lc FROM signals.lab_book_largecap ORDER BY rank_lc"),
+        # the book in names trading $2m+ a day: what the pitch page leads with
+        "book_tradable": _optional("lab_book_tradable", f"SELECT {LAB_BOOK_COLS}, dollar_vol, rank_lc, n_lc, side_lc FROM signals.lab_book_tradable ORDER BY rank_lc"),
         "book_5": db.rows(f"SELECT {LAB_BOOK_COLS}, generosity, generosity_rank, health5, rank5, n5, side5 FROM signals.lab_book_5 ORDER BY rank5"),
         "risk_fits": db.rows("SELECT * FROM signals.lab_risk_fits WHERE fit_qtr = (SELECT max(fit_qtr) FROM signals.lab_risk_fits) ORDER BY weight DESC"),
     }
@@ -446,7 +448,10 @@ def pressure():
                    (SELECT sum(par) FROM signals.pressure_disagreements) AS shared_face,
                    (SELECT avg((gap < 0.02)::INT) FROM signals.pressure_disagreements) AS within_2_cents,
                    (SELECT count(*) FROM signals.pressure_disagreements WHERE gap >= 0.05) AS apart_5,
-                   (SELECT count(*) FROM signals.pressure_disagreements WHERE gap >= 0.10) AS apart_10
+                   (SELECT count(*) FROM signals.pressure_disagreements WHERE gap >= 0.10) AS apart_10,
+                   -- the check on our own reading: reports of the newest quarter, and those whose loans add up to the fund's total
+                   (SELECT count(*) FROM signals.bdc_quarter WHERE period_end = (SELECT max(period_end) FROM signals.pressure_holders)) AS reports_latest,
+                   (SELECT count(*) FROM signals.bdc_quarter WHERE data_ok AND period_end = (SELECT max(period_end) FROM signals.pressure_holders)) AS reports_trusted
             """
         ),
         "groups": db.rows(
