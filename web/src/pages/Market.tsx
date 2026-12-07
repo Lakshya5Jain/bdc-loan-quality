@@ -51,6 +51,8 @@ export default function Market() {
   const sectorRows = [...sectors_now.filter((x) => x.sector !== 'Not known'), ...sectors_now.filter((x) => x.sector === 'Not known')]
   const twice = traits.filter((t) => t.times_average >= 2 && !t.trait.startsWith('Manager')).map((t) => t.value.toLowerCase())
   const mgr = traits.filter((t) => t.trait.startsWith('Manager'))
+  const size = traits.filter((t) => t.trait.startsWith('Size')).sort((a, b) => a.value_order - b.value_order)
+  const softT = traits.find((t) => t.trait.startsWith('Sector') && t.value === 'Software')
   const settle = path.filter((x) => x.k >= 1 && x.k <= 4)
   const settleAt = settle.length ? settle.reduce((a, b) => a + b.value, 0) / settle.length : null
 
@@ -158,7 +160,7 @@ export default function Market() {
             </div>
           ))}
         </div>
-        <p className="note">The average is {pct(f.bad_2y.value)}. The small grey number is how many loans are in the row.{twice.length > 0 && <> At least twice the average: {twice.join(', ')}.</>} The size of the loan matters little.{mgr.length === 3 && <> The manager matters a lot: at the worst tenth of managers loans go bad {(mgr[2].bad_2y / mgr[0].bad_2y).toFixed(0)} times as often as at the best tenth.</>}</p>
+        <p className="note">The average is {pct(f.bad_2y.value)}. The small grey number is how many loans are in the row.{twice.length > 0 && <> At least twice the average: {twice.join(', ')}.</>}{size.length > 1 && <> Size matters less: {pct(size[0].bad_2y)} of the smallest loans went bad against {pct(size[size.length - 1].bad_2y)} of the largest.</>}{softT && softT.bad_2y < f.bad_2y.value && <> Software looks ordinary in these tables ({pct(softT.bad_2y)}) because most of these loans finished their two years before {year}; section 5 shows what happened then.</>}{mgr.length === 3 && <> The manager matters a lot: at the worst tenth of managers loans go bad {(mgr[2].bad_2y / mgr[0].bad_2y).toFixed(0)} times as often as at the best tenth.</>}</p>
       </Section>
 
       <Section title="4. How early it shows" meta={`${Math.round(f.went_bad_with_history.value).toLocaleString()} loans that went bad after a year or more on the book`}>
@@ -239,7 +241,7 @@ export default function Market() {
       </Section>
 
       <Section title="6. Who holds the loans under pressure" meta={`${shownLenders.length} funds with $200m or more of loans`}>
-        <p className="sub">For each fund, the share of its loan dollars lent to borrowers on the <Link to="/loans-under-pressure">loans under pressure</Link> list.</p>
+        <p className="sub">For each fund, the share of its loan dollars lent to borrowers on the <Link to="/loans-under-pressure">loans under pressure</Link> list. A high share means more of the fund's book may be marked down next. The note marks the funds that also have little room to borrow, which are the ones most likely to have to sell.</p>
         <div className="controls"><label><input type="checkbox" checked={privateToo} onChange={(e) => setPrivateToo(e.target.checked)} /> include funds that are not listed</label></div>
         <div className="panel"><DataTable data={shownLenders} columns={lenderCols} initialSort={[{ id: 'share_under_pressure', desc: true }]} maxRows={60} /></div>
       </Section>
