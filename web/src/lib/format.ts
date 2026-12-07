@@ -21,11 +21,18 @@ export const signedPct = (v: number | null | undefined, d = 1) => {
 /** SEC filer names arrive in capitals ("GOLDMAN SACHS BDC, INC."); keep only real abbreviations upper-case. */
 const KEEP_UPPER = new Set(['BDC', 'LLC', 'LP', 'FS', 'KKR', 'SLR', 'PGIM', 'BCP', 'MSC', 'OFS', 'CION', 'TCP', 'BSP', 'HPS', 'TCW', 'TPG', 'AGL', 'CCS', 'MSD', 'NC', 'JV', 'SCP', 'BNY', 'NMF', 'BDCA', 'SPV', 'AB', 'HMS', 'ABS', 'US', 'USA', 'CCAP', 'TSLX', 'TCPC', 'SBA', 'NAV', 'SVB', 'BC', 'AI', 'GP'])
 const ROMAN = /^(?:i{1,3}|iv|v|vi{1,3}|ix|x{1,2}|xi{1,3})$/i
+// names a firm writes with a capital inside the word
+const OWN_CASE: Record<string, string> = {
+  BLACKROCK: 'BlackRock', MIDCAP: 'MidCap', PENNANTPARK: 'PennantPark', WHITEHORSE: 'WhiteHorse', TRIPLEPOINT: 'TriplePoint',
+  STEPSTONE: 'StepStone', PHENIXFIN: 'PhenixFIN', NEXPOINT: 'NexPoint',
+}
 export const titleCase = (n: string | null | undefined) =>
   (n ?? '').split(' ').map((w) => {
     const core = w.replace(/[.,()&]/g, '')
     if (!core || /\d/.test(core)) return w
     if (KEEP_UPPER.has(core.toUpperCase()) || ROMAN.test(core)) return w.toUpperCase()
+    const own = OWN_CASE[core.toUpperCase()]
+    if (own) return w.toUpperCase().replace(core.toUpperCase(), own)
     return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()
   }).join(' ')
 export const cls = (v: number | null | undefined, invert = false) => {

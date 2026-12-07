@@ -85,7 +85,7 @@ export default function LongShort() {
 
   return (
     <div>
-      <PageHeader eyebrow="1 · For hedge funds" title="Long / short pitch"
+      <PageHeader eyebrow="3 · For hedge funds" title="Long / short pitch"
         lede="A BDC is a bucket of private loans with a stock price on it. Every quarter it must publish what each loan is worth. Read those loan lists for every BDC at once, own the ones with the healthiest books and short the ones with the sickest." />
 
       <div className="stats">
@@ -166,6 +166,7 @@ export default function LongShort() {
           <ul style={{ margin: 0, paddingLeft: 20 }}>
             <li><b>One credit cycle.</b> {s.n_quarters} quarters from late 2022, with no default wave in them.</li>
             <li><b>The same names repeat.</b> A handful of stocks sit in the short book nearly every quarter, so the quarters are not independent tests.</li>
+            <li><b>The score trusts each fund's own values.</b> A fund that values its loans generously looks healthy until it stops.{longs.some((b) => b.ticker === 'HTGC') && <> Hercules Capital, in the long book, was the subject of a short-seller report in February 2026 (Hunterbrook) that questioned its loan values and the interest it takes in kind; the score cannot judge that.</>}</li>
             <li><b>The shorts are small.</b> The stocks that fall the most are tiny and costly to borrow. In large names most of the result comes from the long side.</li>
             <li><b>Small books.</b> Each side holds about nine stocks, so one name can decide a quarter.</li>
             <li><b>Merged names are included.</b> BDCs that were merged away since 2022 are in the test, held to their last trading day. They are never in the book today.</li>

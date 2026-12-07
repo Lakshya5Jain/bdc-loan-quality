@@ -1,9 +1,9 @@
 import { NavLink, Outlet } from 'react-router-dom'
 
 const SECTIONS: { to: string; text: string; sub: string }[] = [
-  { to: '/long-short', text: 'Long / short pitch', sub: 'for hedge funds' },
   { to: '/loans-under-pressure', text: 'Loans under pressure', sub: 'who is slipping, who holds it' },
   { to: '/market', text: 'Private credit market', sub: 'the whole market, in detail' },
+  { to: '/long-short', text: 'Long / short pitch', sub: 'for hedge funds' },
 ]
 const LOOKUP = [
   { to: '/bdcs', text: 'Every fund' }, { to: '/borrowers', text: 'Every borrower' }, { to: '/methods', text: 'How it is built' }, { to: '/glossary', text: 'Glossary' },

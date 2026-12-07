@@ -780,6 +780,19 @@ def test_loans_under_pressure_tables(con):
     assert net < 1e-6
 
 
+def test_lenders_that_sold_are_set_against_a_report_public_before_the_news(con):
+    if not table_exists(con, "signals", "pressure_deals"):
+        pytest.skip("deals not built (uv run soi build pressure)")
+    late = con.execute("SELECT count(*) FROM signals.pressure_deals WHERE as_of IS NULL OR as_of_filed >= announced").fetchone()[0]
+    assert late == 0
+    # a fund whose book is shown either side of a sale reported after it
+    assert con.execute("SELECT count(*) FROM signals.pressure_deals WHERE book_after IS NOT NULL AND book_before IS NULL").fetchone()[0] == 0
+    (near, near_sold), (other, other_sold) = con.execute(
+        "SELECT funds, sold FROM signals.pressure_deal_test ORDER BY row_order").fetchall()
+    listed_sold = con.execute("SELECT count(*) FROM signals.pressure_deals WHERE traded").fetchone()[0]
+    assert 0 < near < other and near_sold <= near and near_sold + other_sold == listed_sold
+
+
 def test_holdings_of_cut_filings_come_from_the_filing(con):
     """The bulk file cuts holding texts at 255 characters and merges the rows that share them."""
     if not table_exists(con, "raw", "direct_preferred") or con.execute("SELECT count(*) FROM raw.direct_preferred").fetchone()[0] == 0:

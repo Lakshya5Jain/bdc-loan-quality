@@ -486,7 +486,17 @@ def pressure():
             "SELECT status, count(*) AS loans, avg((gap >= 0.05)::INT) AS apart_5 FROM signals.pressure_disagreements GROUP BY 1"
         ),
         "test": db.rows("SELECT * FROM signals.pressure_disagreement_test ORDER BY row_order"),
+        # lenders that sold themselves or their loans (from the news) against their last report before it;
+        # empty on a database built before these tables existed
+        "deals": _optional("pressure_deals", "SELECT * FROM signals.pressure_deals ORDER BY announced"),
+        "deal_test": _optional("pressure_deal_test", "SELECT * FROM signals.pressure_deal_test ORDER BY row_order"),
     }
+
+
+def _optional(table: str, sql: str) -> list[dict]:
+    """Rows of a query on a signals table that an older database may not have."""
+    has = db.one("SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = 'signals' AND table_name = ?", [table])
+    return db.rows(sql) if has and has["n"] else []
 
 
 @app.get("/api/market")
