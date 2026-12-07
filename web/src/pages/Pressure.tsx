@@ -75,7 +75,7 @@ export default function Pressure() {
 
   return (
     <div>
-      <PageHeader eyebrow="1 · The list" title="Loans under pressure"
+      <PageHeader eyebrow="1 · The list" title="Loans under pressure" pdf="loans-under-pressure"
         lede={`The borrowers that lenders are marking down or that have stopped paying, from each fund's newest report (${s.latest_period} for most). For every borrower: how much has been lent, what the lenders say it is worth, and every fund that holds it.`} />
 
       <div className="stats">

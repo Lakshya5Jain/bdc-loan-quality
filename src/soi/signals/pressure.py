@@ -27,7 +27,8 @@ Tables (all new):
                               group over the following year (the check that the list means something)
   signals.pressure_deals      lenders that sold themselves or their loans in 2026 (from the news, with sources) and
                               what their last report before the news showed
-  signals.pressure_deal_test  the listed funds of March 2026 by room under the borrowing limit, and who sold since
+  signals.pressure_deal_test  every report of a listed fund, by room under the borrowing limit, and whether a sale
+                              followed within a year
 """
 from __future__ import annotations
 
@@ -89,10 +90,27 @@ WHAT_IT_DOES = [
 ]
 
 
-# Lenders that sold themselves or a large part of their loans, kept by hand from the news, each with its source
-# (read on 6 December 2026). The check on "under pressure": nothing in the filings says a lender close to its
-# borrowing limit sells, but these are the ones that did. `price` is the offer per share where one was given.
+# Lenders that sold themselves or a large part of their loans since the data starts, kept by hand, each with its
+# source (the 8-K with the merger agreement, or the news report; read on 6-7 December 2026). The check on "under
+# pressure": nothing in the filings says a lender close to its borrowing limit sells, but these are the ones that did.
+# `price` is the offer per share where one was given; `buyer_cik` the listed fund on the other side.
 DEALS = [
+    {"cik": 1326003, "announced": "2023-09-06", "kind": "sold itself", "buyer_cik": 1370755, "price": None,
+     "what": "Agreed to merge into BlackRock TCP Capital, a larger fund of the same manager",
+     "source": "SEC filing, 6 September 2023",
+     "url": "https://www.sec.gov/Archives/edgar/data/1326003/000114036123042946/brhc20058329_8k.htm"},
+    {"cik": 1807427, "announced": "2024-08-07", "kind": "sold itself", "buyer_cik": 1655888, "price": None,
+     "what": "Agreed to merge into Blue Owl Capital Corp, a larger fund of the same manager",
+     "source": "SEC filing, 7 August 2024",
+     "url": "https://www.sec.gov/Archives/edgar/data/1807427/000119312524195919/d881306d8k.htm"},
+    {"cik": 1571329, "announced": "2025-01-30", "kind": "sold itself", "buyer_cik": 1372807, "price": None,
+     "what": "Agreed to merge into Portman Ridge Finance (now BCP Investment Corp), run by the same manager",
+     "source": "SEC filing, 4 February 2025",
+     "url": "https://www.sec.gov/Archives/edgar/data/1571329/000119312525020019/d830247d8k.htm"},
+    {"cik": 1512931, "announced": "2025-08-07", "kind": "sold itself", "buyer_cik": 1487428, "price": None,
+     "what": "Agreed to sell its loans to another Monroe fund and then merge into Horizon Technology Finance",
+     "source": "SEC filing, 8 August 2025",
+     "url": "https://www.sec.gov/Archives/edgar/data/1512931/000110465925075721/tm2522963d1_8k.htm"},
     {"cik": 1370755, "announced": "2026-08-06", "kind": "sold loans", "buyer_cik": None, "price": None,
      "what": "Moved $523m of loans, 48% of its debt holdings, into a fund 95% owned by Pantheon, to lower its "
              "borrowing; it said the sale would cut its net asset value by about 10%",
@@ -112,7 +130,10 @@ DEALS = [
      "source": "Yahoo Finance, 24 November 2026",
      "url": "https://finance.yahoo.com/markets/stocks/articles/goldman-sachs-closing-1-5b-214735306.html"},
 ]
-DEAL_TEST_QTR = "2026-03-31"       # the last quarter every listed fund had reported before the first of these deals
+DEAL_WINDOW_DAYS = 365             # a report counts as followed by a sale when the news came within this many days
+# funds that are or were listed: today's tickers and the ones merged away
+LISTED_EVER_SQL = """(SELECT cik, ticker, NULL::DATE AS last_trade FROM ref.bdc_master WHERE is_public AND ticker IS NOT NULL
+                      UNION ALL SELECT cik, ticker, last_trade FROM ref.former_tickers)"""
 DEAL_RANK_MIN = 1e8                # a fund needs this much debt to be ranked on its share of loans below 90
 
 
@@ -281,8 +302,8 @@ def disagreement_test(con: duckdb.DuckDBPyConnection, horizon: int = 4) -> pd.Da
 
 
 def build_deals(con: duckdb.DuckDBPyConnection) -> list[tuple]:
-    """The lenders that sold (DEALS) against what their last report before the news showed, and the listed funds
-    of DEAL_TEST_QTR sorted by room under the borrowing limit with who sold since."""
+    """The lenders that sold (DEALS) against what their last report before the news showed, and every report of a
+    listed fund sorted by room under the borrowing limit with whether a sale followed within a year."""
     con.execute("""CREATE OR REPLACE TEMP TABLE deal_frame (cik BIGINT, announced DATE, kind VARCHAR, buyer_cik BIGINT,
                                                             price DOUBLE, what VARCHAR, source VARCHAR, url VARCHAR)""")
     con.executemany("INSERT INTO deal_frame VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -307,7 +328,7 @@ def build_deals(con: duckdb.DuckDBPyConnection) -> list[tuple]:
                    (SELECT min(q.period_end) FROM q WHERE q.cik = x.cik AND q.period_end > x.announced) AS after
             FROM deal_frame x
         )
-        SELECT d.cik, m.name AS lender, m.ticker, coalesce(m.is_public, FALSE) AS traded, d.announced, d.kind, d.what,
+        SELECT d.cik, m.name AS lender, l.ticker, l.cik IS NOT NULL AS traded, d.announced, d.kind, d.what,
                d.source, d.url, bm.ticker AS buyer, d.price, d.price / f.nav_per_share AS price_to_nav,
                d.as_of, q.filed AS as_of_filed, s.coverage, s.distance_pts AS room_pts, coalesce(s.near_limit, FALSE) AS near_limit,
                coalesce(s.flagged, FALSE) AS flagged,
@@ -321,7 +342,8 @@ def build_deals(con: duckdb.DuckDBPyConnection) -> list[tuple]:
                CASE WHEN d.after IS NOT NULL THEN qb.debt_cost_marked END AS book_before,
                CASE WHEN d.after IS NOT NULL THEN qb.debt_cost_below_90 END AS below_90_before,
                qa.debt_cost_marked AS book_after, qa.debt_cost_below_90 AS below_90_after
-        FROM d LEFT JOIN ref.bdc_master m USING (cik) LEFT JOIN ref.bdc_master bm ON bm.cik = d.buyer_cik
+        FROM d LEFT JOIN ref.bdc_master m USING (cik) LEFT JOIN {LISTED_EVER_SQL} l ON l.cik = d.cik
+        LEFT JOIN ref.bdc_master bm ON bm.cik = d.buyer_cik
         LEFT JOIN q ON q.cik = d.cik AND q.period_end = d.as_of
         LEFT JOIN signals.bdc_quarter y ON y.cik = d.cik AND y.period_end = last_day(d.as_of - INTERVAL 1 YEAR) AND y.data_ok
         LEFT JOIN ranked r ON r.cik = d.cik AND r.period_end = d.as_of
@@ -332,20 +354,25 @@ def build_deals(con: duckdb.DuckDBPyConnection) -> list[tuple]:
         ORDER BY d.announced""")
     con.execute(f"""
         CREATE OR REPLACE TABLE signals.pressure_deal_test AS
-        WITH d AS (SELECT cik, buyer FROM signals.pressure_deals WHERE as_of >= DATE '{DEAL_TEST_QTR}'),
-        f AS (SELECT s.cik, m.ticker, coalesce(s.near_limit, FALSE) AS near,
-                     s.cik IN (SELECT cik FROM d) AS sold, m.ticker IN (SELECT buyer FROM d WHERE buyer IS NOT NULL) AS bought
-              FROM signals.forced_seller s JOIN ref.bdc_master m USING (cik)
-              WHERE s.period_end = DATE '{DEAL_TEST_QTR}' AND m.is_public)
-        SELECT DATE '{DEAL_TEST_QTR}' AS qtr, CASE WHEN near THEN 0 ELSE 1 END AS row_order,
-               CASE WHEN near THEN 'Close to the borrowing limit' ELSE 'All other listed funds' END AS funds_group,
-               count(*) AS funds, count(*) FILTER (WHERE sold) AS sold,
-               string_agg(ticker, ', ' ORDER BY ticker) FILTER (WHERE sold) AS sold_names,
-               count(*) FILTER (WHERE bought) AS bought,
-               string_agg(ticker, ', ' ORDER BY ticker) FILTER (WHERE bought) AS bought_names,
-               string_agg(ticker, ', ' ORDER BY ticker) FILTER (WHERE near) AS names
-        FROM f GROUP BY 1, 2, 3 ORDER BY 2""")
-    return con.execute("SELECT funds_group, funds, sold, sold_names, bought_names FROM signals.pressure_deal_test ORDER BY row_order").fetchall()
+        WITH rep AS (SELECT cik, period AS period_end, min(filed) AS filed FROM core.filings
+                     WHERE form IN ('10-Q', '10-K', '10-KT') GROUP BY 1, 2),
+        r AS (       -- every report of a fund that was listed when the report came out
+            SELECT s.cik, l.ticker, s.period_end, rep.filed, coalesce(s.near_limit, FALSE) AS near,
+                   (SELECT min(d.announced) FROM signals.pressure_deals d WHERE d.cik = s.cik AND d.announced > rep.filed) AS sold_on,
+                   EXISTS (SELECT 1 FROM signals.pressure_deals d WHERE d.cik = s.cik AND d.as_of = s.period_end) AS last_before
+            FROM signals.forced_seller s JOIN {LISTED_EVER_SQL} l USING (cik) JOIN rep USING (cik, period_end)
+            WHERE l.last_trade IS NULL OR rep.filed < l.last_trade
+        ),
+        x AS (SELECT *, coalesce(sold_on <= filed + INTERVAL {DEAL_WINDOW_DAYS} DAY, FALSE) AS followed FROM r)
+        SELECT CASE WHEN near THEN 0 ELSE 1 END AS row_order,
+               CASE WHEN near THEN 'Close to the borrowing limit' ELSE 'More room' END AS funds_group,
+               count(*) AS reports, count(DISTINCT cik) AS funds, min(period_end) AS first_report, max(period_end) AS last_report,
+               count(*) FILTER (WHERE followed) AS followed, avg(followed::INT) AS rate,
+               count(*) FILTER (WHERE last_before) AS sellers,
+               string_agg(ticker, ', ' ORDER BY filed) FILTER (WHERE last_before) AS seller_names
+        FROM x GROUP BY 1, 2 ORDER BY 1""")
+    return con.execute("SELECT funds_group, reports, funds, followed, round(rate, 4), sellers, seller_names "
+                       "FROM signals.pressure_deal_test ORDER BY row_order").fetchall()
 
 
 def build_pressure(con: duckdb.DuckDBPyConnection, log=print) -> str:
@@ -496,7 +523,7 @@ def build_pressure(con: duckdb.DuckDBPyConnection, log=print) -> str:
     n = con.execute("SELECT status, count(*), round(sum(lent) / 1e9, 1) FROM signals.pressure_borrowers GROUP BY 1 ORDER BY 3 DESC").fetchall()
     h = con.execute("""SELECT status, sum(borrowers), sum(borrowers * troubled_within_a_year) / sum(borrowers)
                        FROM signals.pressure_history GROUP BY 1 ORDER BY 3 DESC""").fetchall()
-    log(f"  lenders that sold since the {DEAL_TEST_QTR} reports: {build_deals(con)}")
+    log(f"  reports of listed funds and the sales that followed: {build_deals(con)}")
     log(f"  today: {[(s, int(c), float(bn)) for s, c, bn in n]}")
     log(f"  past lists, troubled within a year: {[(s, int(c), round(float(r), 3)) for s, c, r in h]}")
     return (f"loans under pressure ({newest}): " + ", ".join(f"{int(c):,} {s}" for s, c, _ in n if s not in ('steady', 'vehicle'))

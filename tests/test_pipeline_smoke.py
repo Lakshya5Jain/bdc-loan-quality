@@ -787,10 +787,11 @@ def test_lenders_that_sold_are_set_against_a_report_public_before_the_news(con):
     assert late == 0
     # a fund whose book is shown either side of a sale reported after it
     assert con.execute("SELECT count(*) FROM signals.pressure_deals WHERE book_after IS NOT NULL AND book_before IS NULL").fetchone()[0] == 0
-    (near, near_sold), (other, other_sold) = con.execute(
-        "SELECT funds, sold FROM signals.pressure_deal_test ORDER BY row_order").fetchall()
+    # every listed seller's last report before the news falls in one of the two groups of reports
+    (near, near_sellers), (other, other_sellers) = con.execute(
+        "SELECT reports, sellers FROM signals.pressure_deal_test ORDER BY row_order").fetchall()
     listed_sold = con.execute("SELECT count(*) FROM signals.pressure_deals WHERE traded").fetchone()[0]
-    assert 0 < near < other and near_sold <= near and near_sold + other_sold == listed_sold
+    assert 0 < near < other and near_sellers + other_sellers == listed_sold
 
 
 def test_holdings_of_cut_filings_come_from_the_filing(con):

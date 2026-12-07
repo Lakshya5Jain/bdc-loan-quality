@@ -2,45 +2,90 @@ import { Link } from 'react-router-dom'
 import { PageHeader, Section } from '../components/Page'
 import Stat from '../components/Stat'
 import { useApi } from '../lib/api'
-import { pct, quarterLabel, signedPct, titleCase, usd } from '../lib/format'
+import { pct, signedPct, usd } from '../lib/format'
 
 type Strategy = { summary: { n_quarters: number; quarters_won: number; mean_spread: number | null; latest_period: string } }
-type Deal = {
-  cik: number; lender: string; ticker: string | null; announced: string; kind: string; what: string; source: string; url: string
-  price_to_nav: number | null; as_of: string; coverage: number | null; reports_near: number
-  below_90: number | null; below_90_year_before: number | null
-  book_before: number | null; below_90_before: number | null; book_after: number | null; below_90_after: number | null
-}
-type DealTest = { row_order: number; qtr: string; funds: number; sold: number; sold_names: string | null; bought_names: string | null; names: string | null }
+type Variant = { variant: string; n_quarters: number; mean_net: number; quarters_won_net: number }
+type Lab = { variants: Variant[] }
 type Pressure = {
-  summary: { latest_period: string; funds: number; borrowers: number; lent: number }
+  summary: { latest_period: string; funds: number; borrowers: number; lent: number; apart_5: number }
   groups: { status: string; borrowers: number; lent: number }[]
-  deals?: Deal[]; deal_test?: DealTest[]
+  history: { status: string; troubled_within_a_year: number }[]
+  test: { row_order: number; n: number; higher_cut_10: number; agreed_cut_10: number }[]
+  deals?: { traded: boolean }[]
+  deal_test?: { row_order: number; rate: number; sellers: number }[]
 }
-type Market = { facts: Record<string, { value: number }>; quarters: { qtr: string; below_80: number }[] }
+type Market = {
+  facts: Record<string, { value: number }>
+  quarters: { qtr: string; below_80: number }[]
+  sector_years: { sector: string; year: number; rate_a_year: number }[]
+}
 
-const day = (d: string) => new Date(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
 const Source = ({ href, children }: { href: string; children: string }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>
+const Jump = ({ to, children }: { to: string; children: string }) => <Link className="jump" to={to}>{children} →</Link>
 
 export default function Home() {
   const strat = useApi<Strategy>('/api/strategy')
+  const lab = useApi<Lab>('/api/lab')
   const press = useApi<Pressure>('/api/pressure')
   const market = useApi<Market>('/api/market')
   const s = strat.data?.summary
   const p = press.data
-  const f = market.data?.facts
-  const q = market.data?.quarters
-  const now = q?.[q.length - 1]
-  const yearAgo = q?.[Math.max(q.length - 5, 0)]
-  const group = (k: string) => p?.groups.find((g) => g.status === k)
+  const m = market.data
+  const f = m?.facts
+  const now = m?.quarters[m.quarters.length - 1]
+  const yearAgo = m?.quarters[Math.max(m.quarters.length - 5, 0)]
   const year = f ? Math.round(f.newest_year.value) : null
-  const deals = p?.deals ?? []
+  const group = (k: string) => p?.groups.find((g) => g.status === k)
+  const hist = (k: string) => p?.history.find((h) => h.status === k)?.troubled_within_a_year
+  const t0 = p?.test.find((t) => t.row_order === 0)
   const near = p?.deal_test?.find((t) => t.row_order === 0)
-  const others = p?.deal_test?.find((t) => t.row_order === 1)
+  const other = p?.deal_test?.find((t) => t.row_order === 1)
+  const listedSold = (p?.deals ?? []).filter((d) => d.traded).length
+  const vdef = lab.data?.variants.find((v) => v.variant === 'default_4')
+  const v2m = lab.data?.variants.find((v) => v.variant === 'floor_2m')
+  // software borrowers going bad: the average of the earlier years against the newest
+  const soft = (m?.sector_years ?? []).filter((r) => r.sector === 'Software')
+  const softBefore = soft.filter((r) => year != null && r.year < year)
+  const softAvg = softBefore.length ? softBefore.reduce((a, r) => a + r.rate_a_year, 0) / softBefore.length : null
+  const softNow = soft.find((r) => r.year === year)?.rate_a_year
+
   return (
     <div>
-      <PageHeader eyebrow="BDC loan book" title="Private credit, loan by loan"
-        lede="Business development companies (BDCs) lend to private companies and must publish what every loan is worth, every quarter. Nowhere else can private credit be seen loan by loan. This site reads all of those filings, about 200 funds, and turns them into three things: a list of the loans that are not doing well with every fund that holds them, a picture of the private credit market, and a long / short stock pitch." />
+      <PageHeader eyebrow="Overview" title="Private credit, loan by loan" pdf="overview"
+        lede="Business development companies (BDCs) lend to private companies and must publish what every loan is worth, every quarter. Nowhere else can private credit be seen loan by loan. This site reads all of those filings and turns them into a list of the loans that are not doing well, a picture of the market, and a stock pitch." />
+
+      <div className="cover">
+        <div className="cover-head">The short version</div>
+        <p>Private credit is hard to see. The loans are made privately and valued by the lenders themselves. BDCs are the exception: each must file every loan it holds, and what it thinks the loan is worth, every quarter. This site reads all of those filings{p && <> ({p.summary.funds} funds, {p.summary.borrowers.toLocaleString()} borrowers, {usd(p.summary.lent)} of loans)</>}, checks each fund's loans against the total the fund itself reports, and follows every loan across quarters and across lenders.</p>
+        <p>It matters more than it did. In the first half of 2026 investors took $12.7bn out of non-traded BDCs (<Source href="https://www.investmentnews.com/alternatives/after-a-tough-year-are-private-credit-funds-and-bdcs-in-line-for-a-comeback-in-2027/269075">InvestmentNews, 18 November 2026</Source>), listed funds have been sold and loan books have changed hands at a discount. Each of those decisions rests on what the loans are worth.</p>
+
+        <h3>What the filings show</h3>
+        <ol className="cover-list">
+          {now && yearAgo && f && (
+            <li><b>{now.below_80 > yearAgo.below_80 ? 'More loans are in trouble than a year ago' : 'Fewer loans are in trouble than a year ago'}, and the usual label hides it.</b> {pct(now.below_80)} of loan dollars are valued below 80 cents by their own lenders, against {pct(yearAgo.below_80)} a year earlier. {pct(f.below_80_still_paying.value, 0)} of the loans valued that low are still counted as paying. <Jump to="/market">The market</Jump></li>
+          )}
+          {f && (
+            <li><b>Most loans that go bad warn first. The costly ones do not.</b> {pct(f.sign_2q_before.value, 0)} showed a sign two quarters ahead; {pct(f.no_warning.value, 0)} gave none.{softAvg != null && softNow != null && year && <> Software borrowers went bad at {pct(softAvg)} a year before {year} and at {pct(softNow)} in {year}, many of them from values near 100.</>} <Jump to="/market">The market</Jump></li>
+          )}
+          {p && t0 && (
+            <li><b>Two managers often value the same loan differently, and the higher value tends to give way.</b> {p.summary.apart_5} loans held by two or more managers are valued 5 cents or more apart today. In {t0.n} past cases the higher manager cut its value by 10 cents or more within a year {pct(t0.higher_cut_10, 0)} of the time, against {pct(t0.agreed_cut_10, 0)} where managers agreed. <Jump to="/loans-under-pressure">Loans under pressure</Jump></li>
+          )}
+          {hist('slipping') != null && hist('steady') != null && (
+            <li><b>A list of slipping borrowers works, and still misses a lot.</b> {pct(hist('slipping'), 0)} of the borrowers flagged as slipping in past quarters were troubled within a year, against {pct(hist('steady'), 0)} of steady ones. Checked by hand on the September 2025 list, it also missed about half of the dollars that later went bad. <Jump to="/loans-under-pressure">Loans under pressure</Jump></li>
+          )}
+          {near && other && listedSold > 0 && (
+            <li><b>Funds short of room are the ones that sell.</b> {near.sellers} of the {listedSold} listed BDCs that sold themselves or about half their loans since 2023 were close to their borrowing limit in their last report before the news. A report showing a fund that close was followed by a sale within a year {pct(near.rate, 0)} of the time, against {pct(other.rate, 0)} otherwise. <Jump to="/market">The market, section 7</Jump></li>
+          )}
+          {vdef && (
+            <li><b>For the stocks, the edge is modest and mostly one fact.</b> Owning the healthiest loan books and shorting the sickest kept {signedPct(vdef.mean_net)} a quarter after costs (up in {vdef.quarters_won_net} of {vdef.n_quarters} quarters){v2m && <>, and {signedPct(v2m.mean_net)} in names trading $2m or more a day</>}. Most of it is the NAV trend: a fund whose NAV has been falling tends to keep falling. <Jump to="/long-short">The pitch</Jump></li>
+          )}
+        </ol>
+
+        <h3>What it cannot tell you</h3>
+        <p>Values are the lenders' own estimates: private loans do not trade. The history starts in late 2022, which is one credit cycle{year ? <>, with {year} its first hard year</> : null}. BDCs are a large part of private credit, not all of it. Where a result rests on few cases, the page says so.</p>
+        <p className="sign">Laksh Jain · <a href="mailto:ljain@princeton.edu">ljain@princeton.edu</a></p>
+      </div>
 
       {p && (
         <div className="stats">
@@ -62,7 +107,7 @@ export default function Home() {
         <Link className="card" to="/market">
           <span className="n">2 · The market</span>
           <h3>Private credit market</h3>
-          <p>What the filings say about the whole market: how much is in trouble, which kinds of loans go bad, how early it shows, and which sectors are turning.</p>
+          <p>What the filings say about the whole market: how much is in trouble, which kinds of loans go bad, how early it shows, which sectors are turning, and which funds have had to sell.</p>
           <span className="big">{f && year ? `Borrowers going bad: ${pct(f.bad_rate_before.value)} a year before ${year}, ${pct(f.bad_rate_newest_year.value)} in ${year}` : ' '}</span>
           <span className="go">Read the analysis →</span>
         </Link>
@@ -70,83 +115,17 @@ export default function Home() {
           <span className="n">3 · For hedge funds</span>
           <h3>Long / short pitch</h3>
           <p>Rank the listed BDCs by how healthy their loan books are. Own the healthiest fifth, short the sickest fifth, hold until the next report.</p>
-          <span className="big">{s ? `${s.quarters_won} of ${s.n_quarters} quarters positive · ${signedPct(s.mean_spread)} a quarter before costs` : ' '}</span>
+          <span className="big">{vdef ? `${signedPct(vdef.mean_net)} a quarter after costs · up in ${vdef.quarters_won_net} of ${vdef.n_quarters} quarters` : s ? `${signedPct(s.mean_spread)} a quarter before costs` : ' '}</span>
           <span className="go">Read the pitch →</span>
         </Link>
       </div>
 
-      <Section title="Why it matters now">
-        <div className="findings">
-          {now && yearAgo && (
-            <div className="finding">
-              <div className="v">{pct(now.below_80)}</div>
-              <div className="t">of loan dollars are valued below 80 cents by their own lenders, against {pct(yearAgo.below_80)} a year earlier</div>
-            </div>
-          )}
-          <div className="finding">
-            <div className="v">$12.7bn</div>
-            <div className="t">was taken out of non-traded BDCs by their investors in the first half of 2026 (<Source href="https://www.investmentnews.com/alternatives/after-a-tough-year-are-private-credit-funds-and-bdcs-in-line-for-a-comeback-in-2027/269075">InvestmentNews, 18 November 2026</Source>)</div>
-          </div>
-          {near && others && (
-            <div className="finding">
-              <div className="v">{near.sold} of {near.funds}</div>
-              <div className="t">listed funds that were close to their borrowing limit in the {quarterLabel(near.qtr)} reports have since sold themselves or half their loans. Of the other {others.funds}: {others.sold === 0 ? 'none' : others.sold}</div>
-            </div>
-          )}
-        </div>
-        <div className="prose">
-          <p>Funds are being sold, loan books are changing hands at a discount and investors are asking for their money back. Each of those decisions rests on what the loans are worth, and the only public record of that is the loan list each BDC files.</p>
-        </div>
-      </Section>
-
-      {deals.length > 0 && (
-        <Section title="What happened next: the funds that sold" meta="deals reported since the spring">
-          <div className="prose">
-            <p>A BDC must keep assets of at least $1.50 for every $1 it borrows. A fund close to that line while its loans are being marked down has few ways out: sell loans, raise money, or find a buyer. The filings cannot say which funds will. This year's deals can be set against what each fund's last report said <i>before</i> the news.</p>
-          </div>
-          <div className="panel">
-            <div className="tablewrap">
-              <table className="grid">
-                <thead>
-                  <tr>
-                    <th className="l">Fund</th><th className="l">What happened</th>
-                    <th title="The newest report that was public before the news">Last report before</th>
-                    <th title="Net assets plus borrowings, divided by borrowings, from the balance sheet in that report. The legal minimum is 1.50.">Assets per $1 borrowed</th>
-                    <th title="Share of its loans, at cost, valued below 90 cents: a year before that report, and in it">Loans below 90 cents</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {deals.map((d) => (
-                    <tr key={d.cik}>
-                      <td className="l"><Link to={`/bdcs/${d.cik}`}><b>{titleCase(d.lender)}</b></Link>{d.ticker && <span className="muted"> · {d.ticker}</span>}<span className="sub2">{day(d.announced)}</span></td>
-                      <td className="l" style={{ whiteSpace: 'normal', minWidth: 300, maxWidth: 520 }}>
-                        {d.what}.{d.price_to_nav != null && <> That is {pct(d.price_to_nav, 0)} of the net asset value in its last report.</>}
-                        {d.book_after != null && d.book_before != null && d.book_after < 0.75 * d.book_before && <> The loans valued below 90 cents stayed: {usd(d.below_90_before)} of {usd(d.book_before)} before the sale, {usd(d.below_90_after)} of {usd(d.book_after)} after.</>}
-                        {' '}<span className="muted">(<Source href={d.url}>{d.source}</Source>)</span>
-                      </td>
-                      <td>{quarterLabel(d.as_of)}</td>
-                      <td>{d.coverage == null ? <span className="muted">not in the filing</span> : (
-                        <><b className={d.coverage < 1.5 ? 'neg' : d.coverage <= 1.7 ? 'warn' : ''}>{d.coverage.toFixed(2)}</b>
-                          <span className="sub2">{d.coverage < 1.5 ? 'below the minimum' : d.coverage <= 1.7 ? 'close to the limit' : ''}{d.reports_near > 1 ? `, ${d.reports_near} reports in a row` : ''}</span></>
-                      )}</td>
-                      <td>{pct(d.below_90_year_before)} → <b>{pct(d.below_90)}</b></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-          {near && others && (
-            <p className="note">In the {quarterLabel(near.qtr)} reports {near.funds} listed funds had assets of 1.70 times their borrowings or less ({near.names}). Since then {near.sold} of them ({near.sold_names}) sold themselves or about half their loans{near.bought_names ? `, and ${near.bought_names} is the buyer in one of those deals` : ''}. Of the {others.funds} other listed funds {others.sold === 0 ? 'none sold' : `${others.sold} sold`}{others.bought_names ? ` (${others.bought_names} was a buyer)` : ''}. A handful of deals is an illustration, not a test, and the list was put together from news reports on 6 December 2026, so it may be incomplete.</p>
-          )}
-        </Section>
-      )}
-
       <Section title="Where the numbers come from">
         <div className="prose">
           <p>Everything here comes from the schedule of investments each fund files with the SEC, plus public stock prices. A fund's loans are only used when they add up to the total the fund itself reports. Values are the lenders' own: a loan "valued at 86" means the fund carries it at 86 cents for every dollar it lent.</p>
+          <p><b>A check from outside.</b> Cedarpool, a research firm, read the same September filings on its own and its totals match the ones here to within a few tenths of a percent. The <Link to="/market">market page</Link> gives both sets of figures.</p>
           <p><b>Others read these filings too.</b> Data firms sell watchlists built on them: 9fin's, launched in July 2026, flags loans valued below 90 cents and falling (468 positions, $5.7bn at launch; <Source href="https://www.prnewswire.com/news-releases/9fin-launches-comprehensive-bdc-watchlist-and-identifies-5-7-billion-of-loans-held-by-bdcs-at-risk-302827608.html">its release</Source>). What this site adds: every holder of a borrower side by side, the same loan compared across managers, each list tested against what happened afterwards, and what it missed.</p>
-          <p>You can look up <Link to="/bdcs">any fund</Link> or <Link to="/borrowers">any borrower</Link> and follow a single loan across quarters and across lenders. <Link to="/methods">How it is built</Link> explains every step.</p>
+          <p>You can look up <Link to="/bdcs">any fund</Link> or <Link to="/borrowers">any borrower</Link> and follow a single loan across quarters and across lenders. <Link to="/methods">How it is built</Link> explains every step. This overview and each of the three sections can be saved with the "Download PDF" button at the top of the page.</p>
         </div>
       </Section>
     </div>

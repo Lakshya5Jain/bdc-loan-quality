@@ -45,6 +45,7 @@ export default function LongShort() {
   const longs = book.filter((b) => b.side === 'long')
   const shorts = book.filter((b) => b.side === 'short').slice().reverse()
   const middle = book.filter((b) => !b.side)
+  const hard = periods.filter((p) => p.period_end >= '2025-12-31')     // reports held through 2026, the first hard year in the data
 
   const bookCols: Col<BookRow>[] = [
     { header: 'Ticker', accessorKey: 'ticker', left: true, cell: (c) => <Link to={`/bdcs/${c.row.original.cik}`}><b>{c.getValue<string>()}</b></Link> },
@@ -85,17 +86,21 @@ export default function LongShort() {
 
   return (
     <div>
-      <PageHeader eyebrow="3 · For hedge funds" title="Long / short pitch"
-        lede="A BDC is a bucket of private loans with a stock price on it. Every quarter it must publish what each loan is worth. Read those loan lists for every BDC at once, own the ones with the healthiest books and short the ones with the sickest." />
+      <PageHeader eyebrow="3 · For hedge funds" title="Long / short pitch" pdf="long-short"
+        lede="A BDC is a bucket of private loans with a stock price on it. Every quarter it must publish what each loan is worth. Read those loan lists for every BDC at once, own the ones with the healthiest books and short the ones with the sickest. The edge is real but modest once costs are counted, and most of it is one fact: a fund whose NAV has been falling tends to keep falling." />
 
       <div className="stats">
-        <Stat k="Quarters positive" v={`${s.quarters_won} of ${s.n_quarters}`} d={`${quarterLabel(s.first_period)} to ${quarterLabel(s.last_period)}`} cls="pos" />
-        <Stat k="Long minus short" v={signedPct(s.mean_spread)} d="average a quarter, before costs" cls={good(s.mean_spread)} />
-        <Stat k="Worst quarter" v={signedPct(s.worst_spread)} d={`best ${signedPct(s.best_spread)}`} cls={good(s.worst_spread)} />
-        {v2m && <Stat k="Tradable, after costs" v={signedPct(v2m.mean_net)} d={`names trading $2m+ a day · ${v2m.quarters_won_net} of ${v2m.n_quarters} quarters up`} cls={good(v2m.mean_net)} />}
+        {vdef && <Stat k="After costs" v={signedPct(vdef.mean_net)} d={`a quarter, every name · up in ${vdef.quarters_won_net} of ${vdef.n_quarters} quarters`} cls={good(vdef.mean_net)} />}
+        {v2m && <Stat k="In names a fund can trade" v={signedPct(v2m.mean_net)} d={`after costs, $2m+ a day · up in ${v2m.quarters_won_net} of ${v2m.n_quarters}`} cls={good(v2m.mean_net)} />}
+        {vdef && <Stat k="Worst quarter" v={signedPct(vdef.worst_net)} d="after costs, every name" cls={good(vdef.worst_net)} />}
+        <Stat k="Before costs" v={signedPct(s.mean_spread)} d={`a quarter · positive in ${s.quarters_won} of ${s.n_quarters}`} />
         <Stat k="Book today" v={`${longs.length} / ${shorts.length}`} d={`long / short, of ${s.n_names_now} liquid names`} />
         <Stat k="Data as of" v={s.latest_period} d={`prices ${s.latest_entry_date}`} />
       </div>
+
+      <Explain kind="quiet">
+        <p><b>How to read the headline.</b> Before costs the gap between healthy and sick loan books was positive in {s.quarters_won} of {s.n_quarters} quarters. That flatters it: the same few small stocks sit in the short book almost every quarter, so these are not {s.n_quarters} separate tests, and those stocks are costly to borrow.{vdef && <> After trading and borrowing costs the strategy kept {signedPct(vdef.mean_net)} a quarter{v2m && <>, and {signedPct(v2m.mean_net)} in names trading $2m or more a day</>}.</>} The sections below show the book, every quarter, the costs, and what drives the result.</p>
+      </Explain>
 
       <Section title="The idea">
         <div className="prose">
@@ -164,7 +169,7 @@ export default function LongShort() {
       <Section title="What to keep in mind">
         <Explain kind="warn">
           <ul style={{ margin: 0, paddingLeft: 20 }}>
-            <li><b>One credit cycle.</b> {s.n_quarters} quarters from late 2022, with no default wave in them.</li>
+            <li><b>A short history.</b> {s.n_quarters} quarters from late 2022: one credit cycle.{hard.length > 0 && <> Its first hard stretch is the last {hard.length} quarters of reports ({quarterLabel(hard[0].period_end)} to {quarterLabel(hard[hard.length - 1].period_end)}), when borrowers began going bad at a clearly higher rate. Before costs the gap in those quarters was {hard.map((p) => signedPct(p.spread)).join(', ')}: it held, on three data points.</>}</li>
             <li><b>The same names repeat.</b> A handful of stocks sit in the short book nearly every quarter, so the quarters are not independent tests.</li>
             <li><b>The score trusts each fund's own values.</b> A fund that values its loans generously looks healthy until it stops.{longs.some((b) => b.ticker === 'HTGC') && <> Hercules Capital, in the long book, was the subject of a short-seller report in February 2026 (Hunterbrook) that questioned its loan values and the interest it takes in kind; the score cannot judge that.</>}</li>
             <li><b>The shorts are small.</b> The stocks that fall the most are tiny and costly to borrow. In large names most of the result comes from the long side.</li>

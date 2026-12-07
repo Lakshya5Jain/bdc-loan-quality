@@ -313,6 +313,16 @@ def export_static(
     _export(dest, log=typer.echo)
 
 
+@app.command("export-pdf")
+def export_pdf(
+    base: str = typer.Option("http://localhost:5173", help="Address of the running site"),
+):
+    """A PDF of the overview and of each section, into web/public/data/pdf (run after export-static; the site must be running)."""
+    from soi.export_pdf import export_pdf as _export
+
+    _export(base, log=typer.echo)
+
+
 @app.command()
 def serve(host: str = "127.0.0.1", port: int = 8000, reload: bool = True):
     """Run the FastAPI server."""

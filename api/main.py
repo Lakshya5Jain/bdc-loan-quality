@@ -486,10 +486,29 @@ def pressure():
             "SELECT status, count(*) AS loans, avg((gap >= 0.05)::INT) AS apart_5 FROM signals.pressure_disagreements GROUP BY 1"
         ),
         "test": db.rows("SELECT * FROM signals.pressure_disagreement_test ORDER BY row_order"),
-        # lenders that sold themselves or their loans (from the news) against their last report before it;
-        # empty on a database built before these tables existed
+        **_deals(),
+    }
+
+
+def _deals() -> dict:
+    """Lenders that sold themselves or their loans against their last report before the news, the check over every
+    report of a listed fund, and the listed funds close to the limit today. Empty on a database built before
+    these tables existed."""
+    return {
         "deals": _optional("pressure_deals", "SELECT * FROM signals.pressure_deals ORDER BY announced"),
         "deal_test": _optional("pressure_deal_test", "SELECT * FROM signals.pressure_deal_test ORDER BY row_order"),
+        "deal_near_now": _optional(
+            "pressure_deals",
+            """
+            SELECT m.ticker, s.period_end, s.coverage
+            FROM (SELECT cik, max(period_end) AS period_end FROM signals.forced_seller GROUP BY 1) n
+            JOIN signals.forced_seller s USING (cik, period_end) JOIN ref.bdc_master m USING (cik)
+            WHERE m.is_public AND m.ticker IS NOT NULL AND s.near_limit
+              AND s.period_end >= (SELECT max(period_end) FROM signals.forced_seller) - INTERVAL 135 DAY
+              AND s.cik NOT IN (SELECT cik FROM signals.pressure_deals)
+            ORDER BY s.coverage
+            """,
+        ),
     }
 
 
@@ -529,6 +548,7 @@ def market():
             FROM signals.pressure_lenders WHERE lent >= 2e8 ORDER BY share_under_pressure DESC
             """
         ),
+        **_deals(),     # section 7 of the market page: the lenders that sold
     }
 
 

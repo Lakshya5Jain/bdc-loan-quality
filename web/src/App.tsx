@@ -27,6 +27,7 @@ export default function App() {
         </div>
       </aside>
       <main className="content">
+        <div className="print-head"><span>BDC Loan Book · private credit, loan by loan</span><span>Laksh Jain · ljain@princeton.edu</span></div>
         <Outlet />
       </main>
     </div>

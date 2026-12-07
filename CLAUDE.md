@@ -30,6 +30,8 @@ uv run soi build loanvalue         # loan value estimate: chance of a ten-point 
 uv run soi build pressure          # loans under pressure: troubled / slipping / at-risk borrowers with every lender (needs clean + loanvalue)
 uv run soi build study             # the loan study behind the market page: market by quarter, what goes bad, how early, sectors (also in build all)
 uv run soi build fundvalue         # adjusted NAV per share from the loan estimate + its stock test; needs loanvalue and backtest first
+uv run soi export-static           # every API answer as JSON under web/public/data (wiped first): the public site's data
+uv run soi export-pdf              # PDFs of the overview and the three sections into web/public/data/pdf (after export-static; site must be running)
 uv run soi serve                   # or: uv run uvicorn api.main:app --port 8000
 npm --prefix web run dev           # http://localhost:5173
 uv run pytest                      # parser unit tests + smoke tests against data/soi.duckdb
@@ -184,8 +186,16 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
 - `api/main.py` endpoints read DuckDB read-only via `api/db.py` (per-request cursor).
 - The site (since December 2026) is a home page and three sections, in this order: `Pressure.tsx`
   (`/loans-under-pressure`: `/api/pressure`), `Market.tsx` (`/market`: `/api/market`) and `web/src/pages/LongShort.tsx`
-  (`/long-short`, the hedge fund pitch: `/api/strategy`, `/api/lab`). The home page leads with the loans, a "why it
-  matters now" strip and the lenders that sold (`deals` / `deal_test` in `/api/pressure`). BdcList / BdcDetail, Borrowers / BorrowerDetail, LoanDetail, Method and
+  (`/long-short`, the hedge fund pitch: `/api/strategy`, `/api/lab`). The home page is the overview: a cover note
+  ("The short version": six findings with their figures read from the tables, and what the site cannot tell), the
+  three section cards and where the numbers come from; the user decided against a named borrower write-up. The pitch
+  is shown after costs first (+1.9% a quarter, 14 of 16 quarters; +3.7% in names trading $2m+ a day); the 16 of 16
+  before costs is explained, not led with. The overview and the three sections have a "Download PDF" button
+  (`PdfButton` in `components/Page.tsx`): the file from `soi export-pdf` (`web/public/data/pdf/<name>.pdf`, part of the
+  data bundle) when it exists, else the browser's print dialog; `@media print` in `styles.css` lays every page out
+  for A4 (no navigation, tables in full, charts scaled). Checked at 360-1440 px with a temporary page that loads each
+  route in an iframe and compares `scrollWidth` with `clientWidth`: no page scrolls sideways (wide tables scroll
+  inside their panel). BdcList / BdcDetail, Borrowers / BorrowerDetail, LoanDetail, Method and
   Glossary stay as look-up pages; the earlier pages (Overview, Data, Results, Book, Screener, Vintages, Scorecards,
   Watchlists, Stale marks, Neighbours, Signal tests, Status) are gone and their addresses redirect (`MOVED` in
   `main.tsx`); their API endpoints remain. The public site reads `pressure.json` and `market.json` from the data
@@ -249,15 +259,22 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   of at-risk borrowers were troubled within a year, against 3% of steady ones, in every quarter
   (`pressure_history`; only chances from fits that had not seen the outcome). A lender is "under pressure" when
   `signals.forced_seller` flags it; the filings cannot show that such lenders sell, the 2026 deals do (next point).
-- Lenders that sold (`DEALS` in `signals/pressure.py`, kept by hand from the news with a source each; `signals.pressure_deals`,
-  `signals.pressure_deal_test`; the home page). Each deal is set against the newest report that was public before the
-  news. Of the 7 listed funds with assets of 1.70x borrowings or less in the March 2026 reports (BCIC, CION, GECC, ICMB,
-  MFIC, OFS, TCPC), 3 sold within eight months: BlackRock TCP moved 48% of its loans to a Pantheon fund (6 August),
-  MidCap Financial agreed to be bought by Ares Capital at 81% of its last NAV (27 October), Investcorp Credit agreed to
-  merge into BCP Investment at 90% of NAV (11 November; BCP is itself one of the 7). Of the 45 other listed funds none
-  sold (Ares was a buyer). TCP's loans below 90 cents stayed: $232m of $1,284m before the sale, $213m of $531m after.
-  A handful of cases, and the deal list comes from news searches on 6 December 2026: add a deal to `DEALS` when one is
-  announced, and do not call it a test. Chicago Atlantic BDC absorbing its sister REIT (June 2026) is not a sale.
+- Lenders that sold (`DEALS` in `signals/pressure.py`, kept by hand with a source each: the 8-K with the merger
+  agreement or a news report; `signals.pressure_deals`, `signals.pressure_deal_test`; section 7 of the market page,
+  point 5 of the overview). Each deal is set against the newest report that was public before the news. Every listed
+  BDC that sold itself or about half its loans since 2023 is in the list: BlackRock Capital (BKCC, 2023), Blue Owl III
+  (OBDE, 2024), Logan Ridge (LRFC, 2025), Monroe (MRCC, 2025), BlackRock TCP (48% of its loans to a Pantheon fund,
+  August 2026), MidCap Financial (bought by Ares Capital at 81% of its last NAV, October 2026), Investcorp Credit (into
+  BCP Investment at 90% of NAV, November 2026), plus one private fund (Goldman's PMMC II, sold at 94.75). 4 of the 7
+  listed sellers had assets of 1.70x borrowings or less in that report (MRCC for ten reports in a row, TCPC, MFIC,
+  ICMB below the 1.50 minimum); the 3 that had room (BKCC, OBDE, LRFC) merged into a larger fund of the same manager.
+  Over every report of a listed fund since 2022: 115 showed the fund close to the limit and 12% of those were
+  followed by a sale within a year, against 2% of the 759 others (reports of one fund are not independent; reports of
+  the last year have had less than a year). TCP's loans below 90 cents stayed: $232m of $1,284m before the sale,
+  $213m of $531m after. Close to the limit in the newest reports and not in a deal: BCIC, OFS, GECC. Seven sales is a
+  small number: add a deal to `DEALS` when one is announced and keep the wording modest. A fund absorbing another
+  (Chicago Atlantic BDC and its sister REIT, June 2026) is a buyer, not a seller. Merged-away funds are listed through
+  `ref.former_tickers` (`LISTED_EVER_SQL`).
 - Outside context, read on 6 December 2026 (sources linked on the home and market pages). Cedarpool read the same
   September filings (162 funds): 3.91% of debt below 80 cents, 7.40% below 90, average value 97.56; ours 3.80%, 7.03%,
   97.66. Watchlists on these filings are now sold: 9fin's (July 2026) flags loans below 90 and falling, 468 positions,

@@ -207,3 +207,89 @@ td.heatcell { text-align: right; font-family: var(--font-mono); font-size: 12.5p
   .cards { grid-template-columns: 1fr; }
   .minis { grid-template-columns: 1fr; }
 }
+
+/* ---- overview: the cover note, the PDF button ------------------------------------------------ */
+.eyebrow-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 28px; }
+button.pdf { font: inherit; font-size: 12px; font-weight: 600; color: var(--accent); background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 5px 11px; cursor: pointer; white-space: nowrap; }
+button.pdf:hover, button.pdf:focus-visible { border-color: var(--accent); }
+.cover { background: var(--panel); border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; padding: 20px 26px 16px; margin: 4px 0 22px; max-width: 96ch; line-height: 1.6; font-size: 14.5px; }
+.cover-head { font-family: var(--font-display); font-size: 20px; font-weight: 600; margin-bottom: 8px; }
+.cover p { margin: 0 0 12px; }
+.cover h3 { margin: 18px 0 8px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .1em; color: var(--accent); }
+.cover-list { margin: 0 0 6px; padding-left: 22px; }
+.cover-list li { margin-bottom: 10px; padding-left: 4px; }
+.cover-list li::marker { font-family: var(--font-mono); color: var(--accent); font-weight: 600; }
+a.jump { white-space: nowrap; font-weight: 600; font-size: 13px; }
+.cover .sign { margin: 14px 0 0; padding-top: 10px; border-top: 1px solid var(--rule-2); font-size: 13px; color: var(--ink-2); }
+table.grid td.what { white-space: normal; min-width: 280px; max-width: 520px; line-height: 1.45; }
+.print-head { display: none; }
+
+/* ---- phones ---------------------------------------------------------------------------------- */
+@media (max-width: 600px) {
+  h1 { font-size: 25px; }
+  h2 { font-size: 18px; margin-top: 26px; }
+  .lede { font-size: 15px; }
+  .content { padding: 16px 12px 48px; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat { padding: 10px 11px; }
+  .stat .v { font-size: 18px; overflow-wrap: anywhere; }
+  .cover { padding: 16px 16px 12px; font-size: 14px; }
+  .cover-list { padding-left: 18px; }
+  .findings { grid-template-columns: 1fr; }
+  .panel { padding: 10px; }
+  .chart { height: 220px; }
+  .controls input, .controls select { min-width: 0 !important; flex: 1 1 150px; }
+  table.grid td.what, table.grid td.wrap, table.grid td.why { min-width: 210px; }
+  a.card { padding: 16px 16px 14px; }
+  .defs { grid-template-columns: 1fr; gap: 2px 0; }
+  .defs dd { margin-bottom: 8px; }
+}
+
+/* ---- paper and PDF: the page without the navigation, tables in full, nothing cut in half ------ */
+@media print {
+  @page { size: A4; margin: 13mm 12mm 15mm; @bottom-right { content: counter(page) " / " counter(pages); font-size: 8pt; color: #7b858d; } }
+  :root { font-size: 11.5px; }
+  html, body { background: #fff; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .app { display: block; }
+  .sidebar, .noprint, .controls, .more, .tabs, a.card .go { display: none !important; }
+  .content { padding: 0; max-width: none; }
+  .print-head { display: flex; justify-content: space-between; gap: 12px; font-size: 10px; color: var(--ink-3); border-bottom: 1px solid var(--rule); padding-bottom: 5px; margin-bottom: 12px; }
+  .section, .panel, .tablewrap { overflow: visible !important; }
+  .panel, .stat, .finding, .explain, a.card, .cover-list li, table.mini, .chart, tr { break-inside: avoid; }
+  h2, h3, .section-head { break-after: avoid; }
+  .section { margin-bottom: 18px; }
+  h2 { margin-top: 18px; }
+  .cover, .prose, .lede, .explain, .note, .sub { max-width: none; }
+  .cards { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  a.card { padding: 12px 14px; }
+  .stats { grid-template-columns: repeat(auto-fit, minmax(98px, 1fr)); gap: 7px; margin-bottom: 12px; }
+  .stat { padding: 8px 9px; }
+  .stat .v { font-size: 15px; }
+  .stat .k { font-size: 8.5px; }
+  .stat .d { font-size: 9.5px; }
+  /* a long table runs over pages; only short blocks are kept whole */
+  .panel:has(table.grid) { break-inside: auto; }
+  .lede { font-size: 13.5px; margin-bottom: 10px; }
+  h1 { font-size: 25px; }
+  .cover { font-size: 12px; line-height: 1.5; padding: 12px 18px 9px; margin-bottom: 12px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+  .cover-head { font-size: 16px; margin-bottom: 5px; }
+  .cover p { margin-bottom: 7px; }
+  .cover h3 { margin: 10px 0 5px; font-size: 9.5px; }
+  .cover-list li { margin-bottom: 5px; }
+  .cover .sign { margin-top: 8px; padding-top: 6px; font-size: 11px; }
+  a.jump { font-size: 11px; }
+  .findings { grid-template-columns: repeat(3, 1fr); }
+  .minis { grid-template-columns: repeat(2, 1fr); }
+  table.grid, table.grid td { font-size: 9.5px; }
+  table.grid td.l { font-size: 10px; }
+  table.grid th, table.grid td { white-space: normal; padding: 3px 5px; }
+  table.grid th { position: static; font-size: 8.5px; }
+  table.grid td .sub2 { font-size: 9px; max-width: none; }
+  table.grid td.what, table.grid td.wrap, table.grid td.why { min-width: 0; max-width: none; }
+  /* a chart keeps the size it was drawn at on screen: scale it to the paper */
+  .recharts-responsive-container, .recharts-wrapper { width: 100% !important; max-width: 100% !important; }
+  .recharts-wrapper > svg { width: 100% !important; height: 100% !important; }
+  details.panel:not([open]) { display: none; }
+  a { text-decoration: none; }
+}

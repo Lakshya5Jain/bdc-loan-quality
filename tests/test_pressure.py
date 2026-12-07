@@ -30,11 +30,12 @@ def test_loan_funds_and_securitisations_are_not_borrowers():
         assert not pr.VEHICLE_RE.search(name), name
 
 
-def test_deals_are_dated_sourced_and_after_the_test_quarter():
+def test_deals_are_dated_sourced_and_in_order():
     import datetime as dt
     assert len({d["cik"] for d in pr.DEALS}) == len(pr.DEALS)
+    assert [d["announced"] for d in pr.DEALS] == sorted(d["announced"] for d in pr.DEALS)
     for d in pr.DEALS:
         assert d["kind"] in ("sold loans", "sold itself")
         assert d["url"].startswith("https://") and d["source"]
-        assert dt.date.fromisoformat(d["announced"]) > dt.date.fromisoformat(pr.DEAL_TEST_QTR)
+        assert dt.date(2022, 9, 30) < dt.date.fromisoformat(d["announced"]) <= dt.date.today()
         assert not d["what"].endswith(".")          # the page adds the full stop and the source
