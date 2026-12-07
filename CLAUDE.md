@@ -256,6 +256,23 @@ Set `TIINGO_API_KEY=...` in `.env` (free token) for prices of BDCs that no longe
   shared pieces ($219bn face), median gap 0.6 cents, 82% within 2 cents; 66 differ by 5+ cents and 25 by 10+ (Securonix
   48 at Morgan Stanley / 73 at Blue Owl; CDK Global 52 at Blue Owl / 70 at HPS). A 5-cent gap is on 2% of steady
   pieces and about 40% of troubled or slipping ones. No manager is far from the others on average (all within a cent).
+- Who was right when two managers disagreed (`data/research_scratch/disagree_history.py`, December 2026; a scratch
+  run, not in the system): 172 loans first seen 5-20 cents apart between December 2021 and September 2025, the same
+  loan a year later on the managers' own later values (a loan that left keeps its last value). By count it is even:
+  the lower manager right in 43%, the higher in 44%, in between 13%. By size it is not: the loans ended at 88.8 on
+  average against 88.1 (lower) and 95.6 (higher), 23% ended below the lower value, and the higher manager cut 10+
+  cents in 15% of cases against 2% where managers agreed (11% against 2% for loans it valued 97+). 10-20 cents apart
+  (26 loans): lower right 58%, higher 19%. Not stable by year: the lower was right in 31% of the 2022 cases, 34% of
+  2023, 75% of 2024, 61% of 2025. Gaps of 20+ cents were mostly misread data or different pieces and are left out.
+- Misread values: a loan's value falls to near zero for one quarter and is back the next (793 loan-quarters with
+  value / cost below 0.5 between quarters at 85+; NCWS at Goldman Sachs Private Credit: $174m, $0.95m, $168m). Mostly
+  Goldman's funds; the cause is not traced (a guess: the loan and its undrawn line share one cut-off text). They are
+  still in `signals.loan_quarter`, so they make false "troubled, then recovered" borrowers and false drops among the
+  loan model's outcomes. A test on past quarters must set them aside; in the newest quarter they cannot be told from
+  a real collapse (23 lines, $97m, fell from 85+ to below 50 in September 2026).
+- A borrower row can blend loans that sit very differently. Pluralsight "39 cents" (September 2026) is the senior
+  loan from the 2024 restructuring (S+4.50%: 81-89 cents) and the junior all-PIK loan (S+7.50%: 0-5 cents), both
+  labelled first lien by every lender. Read a troubled borrower by margin before quoting one number.
 - Adjusted NAV per share (`signals/fund_value.py`, `signals.fv_funds`) = NAV per share x (1 + expected change of the
   scored loans in dollars / net assets). Tested December 2026 on the filings of June 2024 - March 2026: price against
   adjusted NAV ranks the names like plain price / NAV (rank correlation 0.99; the adjustment is ~2% of NAV, discounts
